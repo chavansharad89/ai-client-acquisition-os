@@ -528,6 +528,87 @@ describe('ContentItemProgressRepository: real concurrency (migration 0069)', () 
   });
 });
 
+// Deterministic, sequential proof of the Product Owner's core invariant
+// ("completion never regresses, and completed_at is set once and never
+// moves") against the REAL repository SQL -- not the in-memory fake
+// (packages/core-cms/src/contentItemProgressRepository.test.ts), and not
+// via a timing-dependent race like the concurrency block above. Each
+// call here is plain sequential await; nothing is run concurrently. This
+// is what the fake-repo tests already prove and what the concurrency
+// tests above prove under contention, but neither proves it as a direct,
+// non-racy assertion against the real SQL's SET clauses -- e.g. that
+// recordView's SET list never reintroduces status/completed_at, or that
+// markComplete's COALESCE actually pins completed_at rather than
+// overwriting it. Follows this file's sibling fake-repo test's own
+// convention (contentItemProgressRepository.test.ts) of a short
+// `setTimeout` between calls so a later timestamp would be visibly
+// different from an earlier one if the bug existed, rather than merely
+// asserting equality that could pass by both calls landing in the same
+// tick regardless of correctness.
+describe('ContentItemProgressRepository: sequential completion invariants against real Postgres', () => {
+  it('recordView after markComplete never regresses status or moves completed_at', async () => {
+    const db = await freshDb('progress_repo_seq_complete_then_view');
+    const userId = await seedUser(db, 'o');
+    const assetId = await seedAsset(db, 'o');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+
+      const completed = await repo.markComplete(userId, assetId);
+      expect(completed.status).toBe('COMPLETED');
+      expect(completed.completedAt).not.toBeNull();
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const viewed = await repo.recordView(userId, assetId);
+      expect(viewed.status).toBe('COMPLETED');
+      expect(viewed.completedAt).toEqual(completed.completedAt);
+
+      const { rows } = await db.client.query(
+        `SELECT status, completed_at FROM content_item_progress WHERE user_id = $1 AND content_item_id = $2`,
+        [userId, assetId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('COMPLETED');
+      expect(rows[0].completed_at).toEqual(completed.completedAt);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('a second sequential markComplete call never moves completed_at', async () => {
+    const db = await freshDb('progress_repo_seq_complete_twice');
+    const userId = await seedUser(db, 'p');
+    const assetId = await seedAsset(db, 'p');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+
+      const first = await repo.markComplete(userId, assetId);
+      expect(first.status).toBe('COMPLETED');
+      expect(first.completedAt).not.toBeNull();
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const second = await repo.markComplete(userId, assetId);
+      expect(second.status).toBe('COMPLETED');
+      expect(second.completedAt).toEqual(first.completedAt);
+
+      const { rows } = await db.client.query(
+        `SELECT status, completed_at FROM content_item_progress WHERE user_id = $1 AND content_item_id = $2`,
+        [userId, assetId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('COMPLETED');
+      expect(rows[0].completed_at).toEqual(first.completedAt);
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
 // Important Finding 2 (Task 8 fix-wave review): F1 added
 // `SET LOCAL lock_timeout = '2s'` around recordView/markComplete's
 // upsert, but nothing proved it was actually applied and actually
