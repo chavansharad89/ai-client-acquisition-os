@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 process.env.DATABASE_URL ??= 'postgresql://user:pass@localhost:5432/placeholder';
 process.env.RAZORPAY_KEY_ID ??= 'rzp_test_placeholder';
@@ -18,7 +18,10 @@ import {
   fakeContentItemRepository,
 } from '@acos/core-cms';
 import { hashAccessToken } from '@acos/core-entitlements';
+import { createMemoryRateLimiter, PROGRESS_VIEW_USER_POLICY } from '@acos/rate-limit';
 import { fakeSubscriptionPeriodRepository, type SubscriptionPeriod } from '@acos/core-subscriptions';
+
+import { __setRateLimiterForTests } from '../../../../../src/server/rateLimit';
 
 // POST /access/[productId]/progress/view — Learning Progress Task 4.
 // Mirrors apps/web/app/api/cms/content/[id]/route.test.ts's
@@ -110,6 +113,12 @@ async function publishedAsset(owningProductId: 'ai_income_99' | 'ai_freelancing_
 }
 
 describe('POST /access/[productId]/progress/view', () => {
+  afterEach(() => {
+    // Reset the module-singleton limiter so an exhausted-for-this-test
+    // override never leaks into a later test in this file.
+    __setRateLimiterForTests(null);
+  });
+
   it('redirects an unauthenticated request to /access/login built from APP_BASE_URL', async () => {
     freshDeps();
     const asset = await publishedAsset();
@@ -222,5 +231,43 @@ describe('POST /access/[productId]/progress/view', () => {
 
     expect(contentItemProgress.rows.size).toBe(1);
     expect(contentItemProgress.rows.get(`user-plus::${asset.id}`)?.status).toBe('IN_PROGRESS');
+  });
+
+  it('returns 429 after exceeding the view rate limit for one user', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+
+    const limiter = createMemoryRateLimiter();
+    for (let i = 0; i < PROGRESS_VIEW_USER_POLICY.limit; i += 1) {
+      await limiter.consume('user-plus', PROGRESS_VIEW_USER_POLICY);
+    }
+    __setRateLimiterForTests(limiter);
+
+    const response = await postRequest('ai_income_99', 'tok-plus', { contentItemId: asset.id });
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get('Retry-After')).toBeTruthy();
+    expect(await response.json()).toEqual({
+      error: 'Too many requests. Please wait a moment and try again.',
+      code: 'RATE_LIMITED',
+    });
+    expect(contentItemProgress.rows.size).toBe(0);
+  });
+
+  it('does not rate-limit two different users independently hitting the same endpoint', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+
+    const limiter = createMemoryRateLimiter();
+    for (let i = 0; i < PROGRESS_VIEW_USER_POLICY.limit; i += 1) {
+      await limiter.consume('user-plus', PROGRESS_VIEW_USER_POLICY);
+    }
+    __setRateLimiterForTests(limiter);
+
+    const exhausted = await postRequest('ai_income_99', 'tok-plus', { contentItemId: asset.id });
+    expect(exhausted.status).toBe(429);
+
+    const other = await postRequest('ai_income_99', 'tok-other', { contentItemId: asset.id });
+    expect(other.status).toBe(200);
   });
 });

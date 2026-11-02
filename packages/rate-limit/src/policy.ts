@@ -184,3 +184,34 @@ export const ACTIVATION_CONSUME_IP_POLICY: RateLimitPolicy = {
   limit: 20,
   windowMs: 15 * 60_000,
 };
+
+/**
+ * Learning Progress: recording that a topic was viewed. This fires on
+ * ordinary navigation (open a topic, it plays, move to the next one),
+ * so the ceiling only needs to be high enough that no real learner can
+ * ever hit it by clicking around, while still capping a script that
+ * walks every topic in every product. Keyed by the session userId, not
+ * an IP — this is an authenticated endpoint, and userId is the identity
+ * that actually matters here (an IP-based policy would both under- and
+ * over-count for logged-in traffic behind shared NAT).
+ */
+export const PROGRESS_VIEW_USER_POLICY: RateLimitPolicy = {
+  name: 'progress-view:user',
+  limit: 120,
+  windowMs: 5 * 60_000,
+};
+
+/**
+ * Learning Progress: marking a topic complete. Tighter than view,
+ * because completing a topic is a state transition a real learner makes
+ * at most once per topic, not an ambient navigation event — 60 per five
+ * minutes still comfortably covers someone finishing an entire roadmap
+ * in one sitting, while capping a script that tries to mark everything
+ * done in bulk. Keyed by userId for the same reason as
+ * PROGRESS_VIEW_USER_POLICY.
+ */
+export const PROGRESS_COMPLETE_USER_POLICY: RateLimitPolicy = {
+  name: 'progress-complete:user',
+  limit: 60,
+  windowMs: 5 * 60_000,
+};

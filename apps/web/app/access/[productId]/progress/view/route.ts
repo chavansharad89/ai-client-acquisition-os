@@ -2,9 +2,11 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 import { loadEnv } from '@acos/config';
 import { UnauthenticatedError, requireUser } from '@acos/core-identity';
+import { PROGRESS_VIEW_USER_POLICY } from '@acos/rate-limit';
 
 import { getAccessibleCmsContentItem } from '../../../../../src/server/cmsContentService';
 import { commerceRepositories } from '../../../../../src/server/commerceRepositories';
+import { checkLimits } from '../../../../../src/server/rateLimit';
 import { readSessionToken } from '../../../../../src/server/session';
 
 // POST /access/[productId]/progress/view — records that the signed-in
@@ -24,12 +26,29 @@ import { readSessionToken } from '../../../../../src/server/session';
 // behavior (never a bare JSON 401) — see
 // apps/web/app/api/cms/content/[id]/route.ts for the sibling JSON-API
 // version of this same requireUser/commerceRepositories wiring.
+//
+// RATE LIMITING (Task 5): PROGRESS_VIEW_USER_POLICY, keyed by the
+// session-resolved userId (never IP or a client-supplied value), is
+// checked right after requireUser() succeeds and before the entitlement
+// check — an unauthenticated caller still gets the redirect above, not
+// a 429. A rejection returns 429 with Retry-After directly rather than
+// the uniform-404 shape above: a 429 is expected, standard behavior
+// here, not a denial-reason-leak concern the way the entitlement
+// check's 404 is.
 // -----------------------------------------------------------------------
 
 export async function POST(request: NextRequest, { params }: { params: { productId: string } }) {
   const { identity, subscriptionPeriods, contentItems, contentItemProgress } = commerceRepositories();
   try {
     const userId = await requireUser(identity, readSessionToken(request));
+
+    const rateLimit = await checkLimits([{ identifier: userId, policy: PROGRESS_VIEW_USER_POLICY }]);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
+        { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
+      );
+    }
 
     let body: unknown = null;
     try {

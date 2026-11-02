@@ -2,9 +2,11 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 import { loadEnv } from '@acos/config';
 import { UnauthenticatedError, requireUser } from '@acos/core-identity';
+import { PROGRESS_COMPLETE_USER_POLICY } from '@acos/rate-limit';
 
 import { getAccessibleCmsContentItem } from '../../../../../src/server/cmsContentService';
 import { commerceRepositories } from '../../../../../src/server/commerceRepositories';
+import { checkLimits } from '../../../../../src/server/rateLimit';
 import { readSessionToken } from '../../../../../src/server/session';
 
 // POST /access/[productId]/progress/complete — marks a topic
@@ -17,12 +19,26 @@ import { readSessionToken } from '../../../../../src/server/session';
 // reason, same unauthenticated redirect — the only difference is the
 // repository call at the end (markComplete instead of recordView). See
 // that file's comment for the full rationale; not repeated here.
+//
+// RATE LIMITING (Task 5): same shape as the sibling view route, but
+// keyed off PROGRESS_COMPLETE_USER_POLICY. See that file's comment for
+// the full rationale (userId, not IP; checked after requireUser() and
+// before the entitlement check; 429 + Retry-After, not the uniform-404
+// shape).
 // -----------------------------------------------------------------------
 
 export async function POST(request: NextRequest, { params }: { params: { productId: string } }) {
   const { identity, subscriptionPeriods, contentItems, contentItemProgress } = commerceRepositories();
   try {
     const userId = await requireUser(identity, readSessionToken(request));
+
+    const rateLimit = await checkLimits([{ identifier: userId, policy: PROGRESS_COMPLETE_USER_POLICY }]);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
+        { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
+      );
+    }
 
     let body: unknown = null;
     try {
