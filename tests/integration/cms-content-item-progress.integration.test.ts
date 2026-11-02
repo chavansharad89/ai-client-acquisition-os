@@ -1,3 +1,4 @@
+import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { ADMIN_URL, createTempDatabase, serverReachable, type TempDatabase } from './support/pgIndexHarness';
@@ -12,6 +13,17 @@ import { ADMIN_URL, createTempDatabase, serverReachable, type TempDatabase } fro
 //     progress rows still reference it.
 //   - one row per (user_id, content_item_id) (unique index).
 //   - status/completed_at pairing is enforced by a CHECK constraint.
+//
+// Covers migration 0070 (Learning Progress, Task 2 of 7):
+//   - node_type on a content_items row cannot change once a
+//     content_item_progress row references it
+//     (content_items_node_type_stable_when_progress_exists trigger).
+//   - node_type CAN still change freely while no progress row exists.
+//   - the two triggers' real-concurrency interaction (0069's FOR SHARE
+//     vs. 0070's implicit UPDATE row lock) is deterministic in both
+//     orderings, proven via explicit cross-transaction sequencing
+//     against two separate `pg` connections -- never a sleep/timeout
+//     heuristic.
 
 let reachable = false;
 const open: TempDatabase[] = [];
@@ -155,5 +167,113 @@ describe('content_item_progress schema (migration 0069)', () => {
         completedAt: null,
       }),
     ).rejects.toThrow(/content_item_progress_completed_consistency/);
+  });
+});
+
+// Also nulls the ASSET-only columns so a successful ASSET -> CONTAINER
+// flip satisfies content_items_node_shape (migration 0062) -- these
+// tests only ever flip an ASSET seeded by seedAsset() to CONTAINER.
+const updateNodeTypeSql = `UPDATE content_items SET node_type = $1, storage_key = NULL, asset_kind = NULL, bytes = NULL WHERE id = $2`;
+const insertProgressSql = `INSERT INTO content_item_progress (id, user_id, content_item_id, status, completed_at) VALUES ($1, $2, $3, 'IN_PROGRESS', NULL)`;
+
+describe('content_items node_type stability once progress exists (migration 0070)', () => {
+  it('allows node_type to change on a content item with no progress rows', async () => {
+    const db = await freshDb('nodetype_free');
+    const assetId = await seedAsset(db, 'f');
+
+    await db.client.query(updateNodeTypeSql, ['CONTAINER', assetId]);
+
+    const { rows } = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
+    expect(rows[0].node_type).toBe('CONTAINER');
+  });
+
+  it('rejects node_type change on a content item that has a progress row', async () => {
+    const db = await freshDb('nodetype_locked');
+    const userId = await seedUser(db, 'g');
+    const assetId = await seedAsset(db, 'g');
+    await insertProgress(db, { id: 'progress_g', userId, contentItemId: assetId });
+
+    await expect(db.client.query(updateNodeTypeSql, ['CONTAINER', assetId])).rejects.toThrow(
+      /node_type cannot change/,
+    );
+  });
+});
+
+// Real-concurrency proof that the two triggers' row-locking actually
+// serializes the ASSET<->CONTAINER race (not just that each trigger
+// works alone). Each case uses two separate `pg` connections from a
+// Pool against the same temp database -- a single Client cannot hold
+// two concurrent transactions -- and issues the second statement while
+// the first transaction is still open and uncommitted, so Postgres's
+// own lock-wait forces the ordering. Nothing here waits on a timer.
+describe('content_items node_type vs. content_item_progress: real concurrency (migrations 0069 + 0070)', () => {
+  it('insert-then-update: a concurrent node_type change loses to an uncommitted progress insert and is rejected against the now-current state', async () => {
+    const db = await freshDb('race_insert_first');
+    const userId = await seedUser(db, 'h');
+    const assetId = await seedAsset(db, 'h');
+    const progressId = 'progress_h';
+
+    const pool = new Pool({ connectionString: db.url });
+    const clientA = await pool.connect();
+    const clientB = await pool.connect();
+    try {
+      await clientA.query('BEGIN');
+      await clientA.query(insertProgressSql, [progressId, userId, assetId]); // trigger takes FOR SHARE on assetId; succeeds, uncommitted
+
+      await clientB.query('BEGIN');
+      const bUpdate = clientB.query(updateNodeTypeSql, ['CONTAINER', assetId]); // issued while A still holds the lock; blocks server-side
+
+      await clientA.query('COMMIT'); // releases the lock; B's pending UPDATE can now proceed and re-reads current state
+
+      await expect(bUpdate).rejects.toThrow(/node_type cannot change/);
+      await clientB.query('ROLLBACK');
+
+      const item = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
+      expect(item.rows[0].node_type).toBe('ASSET');
+      const progress = await db.client.query(
+        `SELECT 1 FROM content_item_progress WHERE content_item_id = $1`,
+        [assetId],
+      );
+      expect(progress.rowCount).toBe(1);
+    } finally {
+      clientA.release();
+      clientB.release();
+      await pool.end();
+    }
+  });
+
+  it('update-then-insert: a concurrent progress insert loses to an uncommitted node_type change and is rejected against the now-current state', async () => {
+    const db = await freshDb('race_update_first');
+    const userId = await seedUser(db, 'i');
+    const assetId = await seedAsset(db, 'i');
+    const progressId = 'progress_i';
+
+    const pool = new Pool({ connectionString: db.url });
+    const clientA = await pool.connect();
+    const clientB = await pool.connect();
+    try {
+      await clientB.query('BEGIN');
+      await clientB.query(updateNodeTypeSql, ['CONTAINER', assetId]); // no progress rows yet; trigger permits it; succeeds, uncommitted
+
+      await clientA.query('BEGIN');
+      const aInsert = clientA.query(insertProgressSql, [progressId, userId, assetId]); // issued while B still holds the lock; blocks server-side
+
+      await clientB.query('COMMIT'); // node_type becomes CONTAINER; releases the lock; A's pending INSERT can now proceed and re-reads current state
+
+      await expect(aInsert).rejects.toThrow(/must reference an ASSET/);
+      await clientA.query('ROLLBACK');
+
+      const item = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
+      expect(item.rows[0].node_type).toBe('CONTAINER');
+      const progress = await db.client.query(
+        `SELECT 1 FROM content_item_progress WHERE content_item_id = $1`,
+        [assetId],
+      );
+      expect(progress.rowCount).toBe(0);
+    } finally {
+      clientA.release();
+      clientB.release();
+      await pool.end();
+    }
   });
 });
