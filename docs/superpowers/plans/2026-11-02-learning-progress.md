@@ -303,6 +303,8 @@ git commit -m "feat(cms): guard node_type stability once progress references a c
   ```
   Task 4's routes consume `recordView`/`markComplete` directly; nothing else from this module.
 
+  **Scope note (added post-implementation, final-review finding Important #2):** as built, `ContentItemProgressRepository` supports only `recordView()` and `markComplete()` — there is no progress read/list/aggregation method, and this branch does not calculate any completion percentage anywhere. The `content_item_progress_user_last_viewed_idx` index (migration 0069, on `(user_id, last_viewed_at DESC)`) is write-side-free but currently unread by any query — it is provisioned for a future resume-learning/read query, not exercised by this branch. A future read API, when authorized, would compute a container's completion percentage by joining the `content_items` hierarchy (which ASSET topics belong to a given container) against this table's rows for the requesting user — i.e. counting/aggregating at query time, never a stored percentage column — and would be the first consumer of the `last_viewed_at` index. None of that exists yet; it is out of this branch's scope, consistent with the Interfaces block above ("nothing else from this module").
+
 - [ ] **Step 1: Write the failing unit tests**
 
 ```ts
