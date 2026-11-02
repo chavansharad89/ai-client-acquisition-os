@@ -1,4 +1,5 @@
 import type { SqlClient } from './contentItemRepository';
+import type { SqlPool } from './contentReplacementTransaction';
 import type { ContentItemProgress } from './types';
 
 // Read/write side of content_item_progress (migration 0069, Learning
@@ -18,6 +19,23 @@ import type { ContentItemProgress } from './types';
 // pins completed_at via COALESCE against the existing row, so a second
 // (or concurrent) call is idempotent: completed_at is set once and never
 // moves again.
+//
+// F1 (Task 8, post-review fix wave): both upserts fire migration 0069's
+// enforce_content_item_progress_targets_asset trigger, which takes a
+// `FOR SHARE` lock on the referenced content_items row. Against a small
+// pool (apps/web/src/server/db.ts, max 5) with no bound on that wait, one
+// stalled admin transaction holding the row could stall all customer
+// traffic sharing the pool. Each upsert now runs inside its own explicit
+// transaction with `SET LOCAL lock_timeout = '2s'` set first, so the
+// write fails fast (Postgres error code 55P03) instead of blocking
+// indefinitely -- the error propagates to the caller unchanged (no
+// swallow, no retry). This needs a pinned connection held across
+// BEGIN/SET LOCAL/upsert/COMMIT, which the single-statement `SqlClient`
+// interface can't express, so both methods now take the broader
+// `SqlPool` shape (imported from contentReplacementTransaction.ts,
+// which already defines and exports it, rather than redefining an
+// equivalent interface here) and acquire/release a pinned connection the
+// same way that file's publishReplacementTransaction() does.
 
 export interface ContentItemProgressRepository {
   /**
@@ -64,38 +82,67 @@ function toContentItemProgress(row: ContentItemProgressRow): ContentItemProgress
   };
 }
 
-export function createPgContentItemProgressRepository(sql: SqlClient): ContentItemProgressRepository {
+/**
+ * Runs `run` against a pinned connection inside a transaction with a
+ * bounded `lock_timeout`, mirroring contentReplacementTransaction.ts's
+ * publishReplacementTransaction() acquire/BEGIN/COMMIT-or-ROLLBACK/
+ * release shape. `SET LOCAL` scopes the timeout to this transaction only
+ * -- it never leaks onto the pinned connection after release.
+ */
+async function withLockBoundedTransaction<T>(pool: SqlPool, run: (client: SqlClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL lock_timeout = '2s'`);
+    const result = await run(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    // Best-effort rollback: if this throws too, the original error (e.g.
+    // the 55P03 lock_timeout violation) is the one worth surfacing.
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export function createPgContentItemProgressRepository(sql: SqlPool): ContentItemProgressRepository {
   return {
     async recordView(userId, contentItemId) {
-      const { rows } = await sql.query(
-        `INSERT INTO "content_item_progress"
-             ("id", "user_id", "content_item_id", "status", "first_viewed_at", "last_viewed_at", "completed_at", "created_at", "updated_at")
-         VALUES
-             (gen_random_uuid()::text, $1, $2, 'IN_PROGRESS', now(), now(), NULL, now(), now())
-         ON CONFLICT ("user_id", "content_item_id") DO UPDATE SET
-             "last_viewed_at" = now(),
-             "updated_at" = now()
-         RETURNING *`,
-        [userId, contentItemId],
-      );
-      return toContentItemProgress(rows[0] as ContentItemProgressRow);
+      return withLockBoundedTransaction(sql, async (client) => {
+        const { rows } = await client.query(
+          `INSERT INTO "content_item_progress"
+               ("id", "user_id", "content_item_id", "status", "first_viewed_at", "last_viewed_at", "completed_at", "created_at", "updated_at")
+           VALUES
+               (gen_random_uuid()::text, $1, $2, 'IN_PROGRESS', now(), now(), NULL, now(), now())
+           ON CONFLICT ("user_id", "content_item_id") DO UPDATE SET
+               "last_viewed_at" = GREATEST("content_item_progress"."last_viewed_at", now()),
+               "updated_at" = now()
+           RETURNING *`,
+          [userId, contentItemId],
+        );
+        return toContentItemProgress(rows[0] as ContentItemProgressRow);
+      });
     },
 
     async markComplete(userId, contentItemId) {
-      const { rows } = await sql.query(
-        `INSERT INTO "content_item_progress"
-             ("id", "user_id", "content_item_id", "status", "first_viewed_at", "last_viewed_at", "completed_at", "created_at", "updated_at")
-         VALUES
-             (gen_random_uuid()::text, $1, $2, 'COMPLETED', now(), now(), now(), now(), now())
-         ON CONFLICT ("user_id", "content_item_id") DO UPDATE SET
-             "status" = 'COMPLETED',
-             "last_viewed_at" = now(),
-             "completed_at" = COALESCE("content_item_progress"."completed_at", now()),
-             "updated_at" = now()
-         RETURNING *`,
-        [userId, contentItemId],
-      );
-      return toContentItemProgress(rows[0] as ContentItemProgressRow);
+      return withLockBoundedTransaction(sql, async (client) => {
+        const { rows } = await client.query(
+          `INSERT INTO "content_item_progress"
+               ("id", "user_id", "content_item_id", "status", "first_viewed_at", "last_viewed_at", "completed_at", "created_at", "updated_at")
+           VALUES
+               (gen_random_uuid()::text, $1, $2, 'COMPLETED', now(), now(), now(), now(), now())
+           ON CONFLICT ("user_id", "content_item_id") DO UPDATE SET
+               "status" = 'COMPLETED',
+               "last_viewed_at" = now(),
+               "completed_at" = COALESCE("content_item_progress"."completed_at", now()),
+               "updated_at" = now()
+           RETURNING *`,
+          [userId, contentItemId],
+        );
+        return toContentItemProgress(rows[0] as ContentItemProgressRow);
+      });
     },
   };
 }

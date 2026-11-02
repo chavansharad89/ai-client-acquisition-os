@@ -450,4 +450,44 @@ describe('ContentItemProgressRepository: real concurrency (migration 0069)', () 
       await pool.end();
     }
   });
+
+  // F3 (Task 8, post-review fix wave): an independent security reviewer
+  // empirically reproduced two concurrent *first-time* recordView calls
+  // for the same (user, topic) violating
+  // content_item_progress_last_viewed_after_first (last_viewed_at >=
+  // first_viewed_at) -- whichever call took the ON CONFLICT DO UPDATE
+  // branch could write a last_viewed_at earlier than the first_viewed_at
+  // the other call's INSERT branch had just set, failing the losing
+  // request with a 500 even though the surviving row was otherwise
+  // correct. recordView's SET list now uses GREATEST(last_viewed_at,
+  // now()) instead of a bare now(), making last_viewed_at monotonic and
+  // closing the race. This test is the reproduction: no seeded row, two
+  // concurrent first-time calls via Promise.all against the real
+  // database for a brand-new (user, topic) pair.
+  it('two concurrent first-time recordView calls for a brand-new (user, topic) pair never violate last_viewed_at >= first_viewed_at', async () => {
+    const db = await freshDb('progress_repo_first_view_race');
+    const userId = await seedUser(db, 'l');
+    const assetId = await seedAsset(db, 'l');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+
+      const results = await Promise.all([repo.recordView(userId, assetId), repo.recordView(userId, assetId)]);
+      // Neither call may throw -- both results are already asserted
+      // above by `await`ing them without a rejection; this just confirms
+      // Promise.all settled normally with two values.
+      expect(results).toHaveLength(2);
+
+      const { rows } = await db.client.query(
+        `SELECT * FROM content_item_progress WHERE user_id = $1 AND content_item_id = $2`,
+        [userId, assetId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('IN_PROGRESS');
+      expect(rows[0].last_viewed_at.getTime()).toBeGreaterThanOrEqual(rows[0].first_viewed_at.getTime());
+    } finally {
+      await pool.end();
+    }
+  });
 });

@@ -25,7 +25,15 @@ import { readSessionToken } from '../../../../../src/server/session';
 // the full rationale (userId, not IP; checked after requireUser() and
 // before the entitlement check; 429 + Retry-After, not the uniform-404
 // shape).
+//
+// SECURITY HARDENING (Task 8, post-review fix wave, F4+F5): identical to
+// the sibling .../progress/view/route.ts — see that file's comment for
+// the full rationale (Content-Type/Origin checks folded into the
+// uniform 404, contentItemId validated against content_items.id's UUID
+// shape before getAccessibleCmsContentItem is ever called).
 // -----------------------------------------------------------------------
+
+const CONTENT_ITEM_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function POST(request: NextRequest, { params }: { params: { productId: string } }) {
   const { identity, subscriptionPeriods, contentItems, contentItemProgress } = commerceRepositories();
@@ -40,6 +48,15 @@ export async function POST(request: NextRequest, { params }: { params: { product
       );
     }
 
+    const contentType = request.headers.get('content-type');
+    if (!contentType || (contentType.split(';')[0] ?? '').trim().toLowerCase() !== 'application/json') {
+      return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+    const origin = request.headers.get('origin');
+    if (origin !== null && origin !== new URL(loadEnv().APP_BASE_URL).origin) {
+      return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+
     let body: unknown = null;
     try {
       body = await request.json();
@@ -49,7 +66,8 @@ export async function POST(request: NextRequest, { params }: { params: { product
     const contentItemId =
       typeof body === 'object' &&
       body !== null &&
-      typeof (body as Record<string, unknown>).contentItemId === 'string'
+      typeof (body as Record<string, unknown>).contentItemId === 'string' &&
+      CONTENT_ITEM_ID_PATTERN.test((body as Record<string, unknown>).contentItemId as string)
         ? ((body as Record<string, unknown>).contentItemId as string)
         : null;
 

@@ -35,7 +35,22 @@ import { readSessionToken } from '../../../../../src/server/session';
 // the uniform-404 shape above: a 429 is expected, standard behavior
 // here, not a denial-reason-leak concern the way the entitlement
 // check's 404 is.
+//
+// SECURITY HARDENING (Task 8, post-review fix wave, F4+F5): after the
+// rate-limit check and before the entitlement check, this route now
+// also requires Content-Type: application/json and rejects a PRESENT
+// but mismatched Origin header, both folded into the same uniform 404
+// used for every other rejection reason — an absent Origin is not
+// itself a rejection reason (plain navigations and non-browser same-site
+// callers may not send one), this is additive defense-in-depth on top
+// of the existing SameSite=lax cookie protection, not a replacement for
+// it. contentItemId is also validated against content_items.id's actual
+// shape (gen_random_uuid()::text, migration 0062) before it is ever
+// handed to getAccessibleCmsContentItem, so a malformed id (e.g. a
+// NUL byte) folds into the same uniform 404 instead of a 500.
 // -----------------------------------------------------------------------
+
+const CONTENT_ITEM_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function POST(request: NextRequest, { params }: { params: { productId: string } }) {
   const { identity, subscriptionPeriods, contentItems, contentItemProgress } = commerceRepositories();
@@ -50,6 +65,15 @@ export async function POST(request: NextRequest, { params }: { params: { product
       );
     }
 
+    const contentType = request.headers.get('content-type');
+    if (!contentType || (contentType.split(';')[0] ?? '').trim().toLowerCase() !== 'application/json') {
+      return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+    const origin = request.headers.get('origin');
+    if (origin !== null && origin !== new URL(loadEnv().APP_BASE_URL).origin) {
+      return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+
     let body: unknown = null;
     try {
       body = await request.json();
@@ -59,7 +83,8 @@ export async function POST(request: NextRequest, { params }: { params: { product
     const contentItemId =
       typeof body === 'object' &&
       body !== null &&
-      typeof (body as Record<string, unknown>).contentItemId === 'string'
+      typeof (body as Record<string, unknown>).contentItemId === 'string' &&
+      CONTENT_ITEM_ID_PATTERN.test((body as Record<string, unknown>).contentItemId as string)
         ? ((body as Record<string, unknown>).contentItemId as string)
         : null;
 

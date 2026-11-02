@@ -12,10 +12,9 @@ process.env.GOOGLE_PLACES_API_KEY ??= 'places-key-placeholder-not-real';
 
 import { loadEnv } from '@acos/config';
 import {
-  createAsset,
-  createContainer,
   fakeContentItemProgressRepository,
   fakeContentItemRepository,
+  type ContentItem,
 } from '@acos/core-cms';
 import { hashAccessToken } from '@acos/core-entitlements';
 import { createMemoryRateLimiter, PROGRESS_VIEW_USER_POLICY } from '@acos/rate-limit';
@@ -76,9 +75,19 @@ vi.mock('../../../../../src/server/session', () => ({
 
 const { POST } = await import('./route');
 
-function postRequest(productId: string, cookie: string | undefined, body: unknown) {
+function postRequest(
+  productId: string,
+  cookie: string | undefined,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+) {
   sessionToken = cookie;
-  const init: RequestInit = { method: 'POST' };
+  // Content-Type defaults to application/json (what every real browser
+  // POST from the roadmap UI sends) so tests exercise the F4/F5 route
+  // hardening's happy path by default; a test case can override it (or
+  // add Origin) via extraHeaders.
+  const headers = new Headers({ 'Content-Type': 'application/json', ...extraHeaders });
+  const init: RequestInit = { method: 'POST', headers };
   if (body !== undefined) init.body = JSON.stringify(body);
   return POST(
     new Request(`http://localhost/access/${productId}/progress/view`, init) as never,
@@ -96,20 +105,54 @@ function freshDeps() {
   contentItemProgress = fakeContentItemProgressRepository();
 }
 
-async function publishedAsset(owningProductId: 'ai_income_99' | 'ai_freelancing_499' = 'ai_income_99') {
-  const asset = await createAsset(
-    { contentItems },
-    {
-      owningProductId,
-      parentId: null,
-      title: 'Topic 1',
-      assetKind: 'video',
-      storageKey: `videos/${owningProductId}/topic-1.mp4`,
-      bytes: '1024',
-    },
-  );
-  await contentItems.setStatus(asset.id, 'PUBLISHED');
-  return asset;
+// content_items.id is always gen_random_uuid()::text in production
+// (migration 0062). The route's F4 hardening (Task 8) now validates
+// contentItemId against that shape before ever reaching
+// getAccessibleCmsContentItem, so fixtures must be seeded with
+// UUID-shaped ids too -- otherwise a test meant to exercise a
+// downstream check (CONTAINER, cross-product, archived/wrong-plan) would
+// actually be exercising the new format check instead, and a test meant
+// to exercise the happy path would 404 for the wrong reason. Seeds
+// directly into a fresh fakeContentItemRepository (bypassing
+// createAsset/createContainer's auto-incrementing fake ids) rather than
+// changing that shared fake's id format, which many other packages'
+// tests also depend on.
+function seedContentItem(row: Partial<ContentItem> & Pick<ContentItem, 'owningProductId' | 'nodeType'>): ContentItem {
+  const now = new Date();
+  const item: ContentItem = {
+    id: crypto.randomUUID(),
+    parentId: null,
+    assetKind: null,
+    title: 'Topic 1',
+    description: null,
+    storageKey: null,
+    bytes: null,
+    orderIndex: 0,
+    status: 'PUBLISHED',
+    archivedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    replacesContentItemId: null,
+    previousStorageKey: null,
+    previousStorageRetentionUntil: null,
+    ...row,
+  };
+  contentItems = fakeContentItemRepository([item]);
+  return item;
+}
+
+function publishedAsset(owningProductId: 'ai_income_99' | 'ai_freelancing_499' = 'ai_income_99'): ContentItem {
+  return seedContentItem({
+    owningProductId,
+    nodeType: 'ASSET',
+    assetKind: 'video',
+    storageKey: `videos/${owningProductId}/topic-1.mp4`,
+    bytes: '1024',
+  });
+}
+
+function publishedContainer(owningProductId: 'ai_income_99' | 'ai_freelancing_499' = 'ai_income_99'): ContentItem {
+  return seedContentItem({ owningProductId, nodeType: 'CONTAINER', title: 'Module 1' });
 }
 
 describe('POST /access/[productId]/progress/view', () => {
@@ -132,7 +175,43 @@ describe('POST /access/[productId]/progress/view', () => {
   it('rejects a contentItemId that does not exist', async () => {
     freshDeps();
 
+    const response = await postRequest('ai_income_99', 'tok-plus', { contentItemId: crypto.randomUUID() });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'Not found', code: 'NOT_FOUND' });
+  });
+
+  it('rejects a non-UUID-shaped contentItemId with the same uniform 404 (F4)', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+    void asset;
+
     const response = await postRequest('ai_income_99', 'tok-plus', { contentItemId: 'does-not-exist' });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'Not found', code: 'NOT_FOUND' });
+  });
+
+  it('rejects a request whose Content-Type is not application/json with the same uniform 404 (F5)', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+
+    const response = await postRequest('ai_income_99', 'tok-plus', { contentItemId: asset.id }, { 'Content-Type': 'text/plain' });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'Not found', code: 'NOT_FOUND' });
+  });
+
+  it('rejects a request whose Origin header is present but does not match APP_BASE_URL with the same uniform 404 (F5)', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+
+    const response = await postRequest(
+      'ai_income_99',
+      'tok-plus',
+      { contentItemId: asset.id },
+      { Origin: 'https://evil.example.com' },
+    );
 
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: 'Not found', code: 'NOT_FOUND' });
@@ -154,11 +233,7 @@ describe('POST /access/[productId]/progress/view', () => {
 
   it('rejects a contentItemId whose nodeType is CONTAINER', async () => {
     freshDeps();
-    const container = await createContainer(
-      { contentItems },
-      { owningProductId: 'ai_income_99', parentId: null, title: 'Module 1' },
-    );
-    await contentItems.setStatus(container.id, 'PUBLISHED');
+    const container = publishedContainer('ai_income_99');
 
     const response = await postRequest('ai_income_99', 'tok-plus', { contentItemId: container.id });
 
