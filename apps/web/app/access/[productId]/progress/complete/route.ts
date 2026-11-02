@@ -1,0 +1,64 @@
+import { NextResponse, type NextRequest } from 'next/server';
+
+import { loadEnv } from '@acos/config';
+import { UnauthenticatedError, requireUser } from '@acos/core-identity';
+
+import { getAccessibleCmsContentItem } from '../../../../../src/server/cmsContentService';
+import { commerceRepositories } from '../../../../../src/server/commerceRepositories';
+import { readSessionToken } from '../../../../../src/server/session';
+
+// POST /access/[productId]/progress/complete — marks a topic
+// (content_items ASSET leaf) COMPLETED for the signed-in customer,
+// backing the roadmap UI's "done" state (Learning Progress, Task 4).
+// -----------------------------------------------------------------------
+// Identical wiring to the sibling .../progress/view/route.ts — same
+// access decision (getAccessibleCmsContentItem), same ASSET +
+// same-product check, same undifferentiated 404 for every rejection
+// reason, same unauthenticated redirect — the only difference is the
+// repository call at the end (markComplete instead of recordView). See
+// that file's comment for the full rationale; not repeated here.
+// -----------------------------------------------------------------------
+
+export async function POST(request: NextRequest, { params }: { params: { productId: string } }) {
+  const { identity, subscriptionPeriods, contentItems, contentItemProgress } = commerceRepositories();
+  try {
+    const userId = await requireUser(identity, readSessionToken(request));
+
+    let body: unknown = null;
+    try {
+      body = await request.json();
+    } catch {
+      body = null;
+    }
+    const contentItemId =
+      typeof body === 'object' &&
+      body !== null &&
+      typeof (body as Record<string, unknown>).contentItemId === 'string'
+        ? ((body as Record<string, unknown>).contentItemId as string)
+        : null;
+
+    const item = contentItemId
+      ? await getAccessibleCmsContentItem({ subscriptionPeriods, contentItems }, userId, contentItemId)
+      : null;
+
+    if (!item || item.nodeType !== 'ASSET' || item.owningProductId !== params.productId) {
+      return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+
+    const progress = await contentItemProgress.markComplete(userId, contentItemId as string);
+    return NextResponse.json(
+      {
+        status: progress.status,
+        lastViewedAt: progress.lastViewedAt.toISOString(),
+        completedAt: progress.completedAt ? progress.completedAt.toISOString() : null,
+      },
+      { status: 200 },
+    );
+  } catch (err) {
+    if (err instanceof UnauthenticatedError) {
+      return NextResponse.redirect(new URL('/access/login', loadEnv().APP_BASE_URL));
+    }
+    console.error('Unhandled error in POST /access/[productId]/progress/complete:', err);
+    return NextResponse.json({ error: 'Internal error', code: 'UNKNOWN_ERROR' }, { status: 500 });
+  }
+}
