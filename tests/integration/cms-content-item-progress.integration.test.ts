@@ -176,6 +176,61 @@ describe('content_item_progress schema (migration 0069)', () => {
 const updateNodeTypeSql = `UPDATE content_items SET node_type = $1, storage_key = NULL, asset_kind = NULL, bytes = NULL WHERE id = $2`;
 const insertProgressSql = `INSERT INTO content_item_progress (id, user_id, content_item_id, status, completed_at) VALUES ($1, $2, $3, 'IN_PROGRESS', NULL)`;
 
+type Settled<T> = { ok: true; value: T } | { ok: false; err: unknown };
+
+/** Wraps a query promise so it is handled immediately (no unhandled-rejection
+ * window) and can be awaited later without throwing. */
+function toSettled<T>(p: Promise<T>): Promise<Settled<T>> {
+  return p.then(
+    (value) => ({ ok: true as const, value }),
+    (err: unknown) => ({ ok: false as const, err }),
+  );
+}
+
+/**
+ * Blocks until Postgres itself reports `pid` as waiting on a lock (polling
+ * `pg_stat_activity` from a third connection every 25ms), or fails the test
+ * outright if `settled` resolves first -- which would mean the second
+ * statement never actually contended for the lock, so the test proved
+ * nothing about real concurrency. This is the actual barrier the earlier
+ * review round required in place of "issued before committing": the
+ * ordering guarantee comes from an observed server-side fact, not from
+ * hoping the network/event-loop scheduled things a particular way.
+ */
+async function waitUntilBlockedOnLock(
+  pool: Pool,
+  pid: number,
+  settled: Promise<unknown>,
+  timeoutMs = 5000,
+): Promise<void> {
+  let raceEndedEarly = false;
+  settled.then(() => {
+    raceEndedEarly = true;
+  });
+
+  const probe = await pool.connect();
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (raceEndedEarly) {
+        throw new Error(
+          'the second statement settled before Postgres ever reported it blocked on the lock -- ' +
+            'the intended race window never opened, so this run proves nothing about real concurrency',
+        );
+      }
+      const { rows } = await probe.query(
+        `SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'`,
+        [pid],
+      );
+      if (rows.length > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`pid ${pid} never entered a Lock wait within ${timeoutMs}ms`);
+  } finally {
+    probe.release();
+  }
+}
+
 describe('content_items node_type stability once progress exists (migration 0070)', () => {
   it('allows node_type to change on a content item with no progress rows', async () => {
     const db = await freshDb('nodetype_free');
@@ -204,8 +259,16 @@ describe('content_items node_type stability once progress exists (migration 0070
 // works alone). Each case uses two separate `pg` connections from a
 // Pool against the same temp database -- a single Client cannot hold
 // two concurrent transactions -- and issues the second statement while
-// the first transaction is still open and uncommitted, so Postgres's
-// own lock-wait forces the ordering. Nothing here waits on a timer.
+// the first transaction is still open and uncommitted. Issuing-before-
+// committing is NOT itself the barrier (two sockets, no synchronization
+// point between them -- a client-side race). The actual barrier is
+// waitUntilBlockedOnLock(): a third connection polls pg_stat_activity
+// until Postgres itself reports the second statement's backend PID
+// waiting on a lock, and fails the test outright if the second
+// statement settles before that is observed. Only once the block is
+// server-confirmed does the first transaction commit. Nothing here
+// waits on a timer to produce the ordering -- the poll interval is
+// only how often we check, not what forces the result.
 describe('content_items node_type vs. content_item_progress: real concurrency (migrations 0069 + 0070)', () => {
   it('insert-then-update: a concurrent node_type change loses to an uncommitted progress insert and is rejected against the now-current state', async () => {
     const db = await freshDb('race_insert_first');
@@ -214,30 +277,44 @@ describe('content_items node_type vs. content_item_progress: real concurrency (m
     const progressId = 'progress_h';
 
     const pool = new Pool({ connectionString: db.url });
-    const clientA = await pool.connect();
-    const clientB = await pool.connect();
     try {
-      await clientA.query('BEGIN');
-      await clientA.query(insertProgressSql, [progressId, userId, assetId]); // trigger takes FOR SHARE on assetId; succeeds, uncommitted
+      const clientA = await pool.connect();
+      const clientB = await pool.connect();
+      try {
+        const {
+          rows: [{ pid: bPid }],
+        } = await clientB.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
 
-      await clientB.query('BEGIN');
-      const bUpdate = clientB.query(updateNodeTypeSql, ['CONTAINER', assetId]); // issued while A still holds the lock; blocks server-side
+        await clientA.query('BEGIN');
+        await clientA.query(insertProgressSql, [progressId, userId, assetId]); // trigger takes FOR SHARE on assetId; succeeds, uncommitted
 
-      await clientA.query('COMMIT'); // releases the lock; B's pending UPDATE can now proceed and re-reads current state
+        await clientB.query('BEGIN');
+        const bUpdate = clientB.query(updateNodeTypeSql, ['CONTAINER', assetId]); // issued while A still holds the lock
+        const bSettled = toSettled(bUpdate); // attach a handler now -- the rejection can arrive before we next await anything
 
-      await expect(bUpdate).rejects.toThrow(/node_type cannot change/);
-      await clientB.query('ROLLBACK');
+        await waitUntilBlockedOnLock(pool, bPid, bSettled); // real server-observed barrier; throws if B never actually blocked
 
-      const item = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
-      expect(item.rows[0].node_type).toBe('ASSET');
-      const progress = await db.client.query(
-        `SELECT 1 FROM content_item_progress WHERE content_item_id = $1`,
-        [assetId],
-      );
-      expect(progress.rowCount).toBe(1);
+        await clientA.query('COMMIT'); // releases the lock; B's pending UPDATE can now proceed and re-reads current state
+
+        const bResult = await bSettled;
+        expect(bResult.ok).toBe(false);
+        if (!bResult.ok) {
+          expect(bResult.err).toMatchObject({ message: expect.stringContaining('node_type cannot change') });
+        }
+        await clientB.query('ROLLBACK');
+
+        const item = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
+        expect(item.rows[0].node_type).toBe('ASSET');
+        const progress = await db.client.query(
+          `SELECT 1 FROM content_item_progress WHERE content_item_id = $1`,
+          [assetId],
+        );
+        expect(progress.rowCount).toBe(1);
+      } finally {
+        clientA.release();
+        clientB.release();
+      }
     } finally {
-      clientA.release();
-      clientB.release();
       await pool.end();
     }
   });
@@ -249,31 +326,69 @@ describe('content_items node_type vs. content_item_progress: real concurrency (m
     const progressId = 'progress_i';
 
     const pool = new Pool({ connectionString: db.url });
-    const clientA = await pool.connect();
-    const clientB = await pool.connect();
     try {
-      await clientB.query('BEGIN');
-      await clientB.query(updateNodeTypeSql, ['CONTAINER', assetId]); // no progress rows yet; trigger permits it; succeeds, uncommitted
+      const clientA = await pool.connect();
+      const clientB = await pool.connect();
+      try {
+        const {
+          rows: [{ pid: aPid }],
+        } = await clientA.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
 
-      await clientA.query('BEGIN');
-      const aInsert = clientA.query(insertProgressSql, [progressId, userId, assetId]); // issued while B still holds the lock; blocks server-side
+        await clientB.query('BEGIN');
+        await clientB.query(updateNodeTypeSql, ['CONTAINER', assetId]); // no progress rows yet; trigger permits it; succeeds, uncommitted
 
-      await clientB.query('COMMIT'); // node_type becomes CONTAINER; releases the lock; A's pending INSERT can now proceed and re-reads current state
+        await clientA.query('BEGIN');
+        const aInsert = clientA.query(insertProgressSql, [progressId, userId, assetId]); // issued while B still holds the lock
+        const aSettled = toSettled(aInsert); // attach a handler now -- same unhandled-rejection risk as above
 
-      await expect(aInsert).rejects.toThrow(/must reference an ASSET/);
-      await clientA.query('ROLLBACK');
+        await waitUntilBlockedOnLock(pool, aPid, aSettled); // real server-observed barrier; throws if A never actually blocked
 
-      const item = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
-      expect(item.rows[0].node_type).toBe('CONTAINER');
-      const progress = await db.client.query(
-        `SELECT 1 FROM content_item_progress WHERE content_item_id = $1`,
-        [assetId],
-      );
-      expect(progress.rowCount).toBe(0);
+        await clientB.query('COMMIT'); // node_type becomes CONTAINER; releases the lock; A's pending INSERT can now proceed and re-reads current state
+
+        const aResult = await aSettled;
+        expect(aResult.ok).toBe(false);
+        if (!aResult.ok) {
+          expect(aResult.err).toMatchObject({ message: expect.stringContaining('must reference an ASSET') });
+        }
+        await clientA.query('ROLLBACK');
+
+        const item = await db.client.query(`SELECT node_type FROM content_items WHERE id = $1`, [assetId]);
+        expect(item.rows[0].node_type).toBe('CONTAINER');
+        const progress = await db.client.query(
+          `SELECT 1 FROM content_item_progress WHERE content_item_id = $1`,
+          [assetId],
+        );
+        expect(progress.rowCount).toBe(0);
+      } finally {
+        clientA.release();
+        clientB.release();
+      }
     } finally {
-      clientA.release();
-      clientB.release();
       await pool.end();
     }
+  });
+
+  it('a non-node_type UPDATE (e.g. storage_key replacement) still succeeds on a content item that has progress rows', async () => {
+    // Closes a documentation gap: the new trigger is scoped to node_type
+    // only (BEFORE UPDATE OF "node_type"), so the publishReplacementTransaction
+    // shape of update -- storage_key/asset_kind/bytes/updated_at, never
+    // node_type -- must remain untouched by it even once progress exists.
+    const db = await freshDb('nodetype_untouched_fields');
+    const userId = await seedUser(db, 'j');
+    const assetId = await seedAsset(db, 'j');
+    await insertProgress(db, { id: 'progress_j', userId, contentItemId: assetId });
+
+    await db.client.query(
+      `UPDATE content_items SET storage_key = $2, asset_kind = $3, bytes = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [assetId, 'storage/replaced', 'video', 2048],
+    );
+
+    const { rows } = await db.client.query(
+      `SELECT node_type, storage_key, bytes FROM content_items WHERE id = $1`,
+      [assetId],
+    );
+    expect(rows[0].node_type).toBe('ASSET');
+    expect(rows[0].storage_key).toBe('storage/replaced');
+    expect(Number(rows[0].bytes)).toBe(2048);
   });
 });
