@@ -217,6 +217,34 @@ describe('POST /access/[productId]/progress/view', () => {
     expect(await response.json()).toEqual({ error: 'Not found', code: 'NOT_FOUND' });
   });
 
+  it('accepts a request whose Origin header is present and matches APP_BASE_URL (F5)', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+
+    const response = await postRequest(
+      'ai_income_99',
+      'tok-plus',
+      { contentItemId: asset.id },
+      { Origin: new URL(loadEnv().APP_BASE_URL).origin },
+    );
+
+    expect(response.status).toBe(200);
+  });
+
+  it('accepts Content-Type: application/json with a charset parameter (F5)', async () => {
+    freshDeps();
+    const asset = await publishedAsset();
+
+    const response = await postRequest(
+      'ai_income_99',
+      'tok-plus',
+      { contentItemId: asset.id },
+      { 'Content-Type': 'application/json; charset=utf-8' },
+    );
+
+    expect(response.status).toBe(200);
+  });
+
   it('rejects a contentItemId belonging to a different product than the URL', async () => {
     freshDeps();
     subscriptionPeriods = fakeSubscriptionPeriodRepository([

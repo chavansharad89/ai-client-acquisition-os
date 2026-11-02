@@ -490,4 +490,104 @@ describe('ContentItemProgressRepository: real concurrency (migration 0069)', () 
       await pool.end();
     }
   });
+
+  // Important Finding 1 (Task 8 fix-wave review, PO-authorized follow-up
+  // fix): the same race F3 closed in recordView was still reachable
+  // through markComplete's own first-time-call path (two concurrent
+  // first-time markComplete calls, or a first-time recordView racing a
+  // first-time markComplete, for a brand-new (user, topic) pair) --
+  // markComplete's own ON CONFLICT branch still set last_viewed_at to a
+  // bare now(). markComplete's last_viewed_at now uses the same
+  // GREATEST(...) pattern; status/completed_at are unchanged. This test
+  // is the reproduction: no seeded row, two concurrent first-time
+  // markComplete calls via Promise.all for a brand-new (user, topic)
+  // pair.
+  it('two concurrent first-time markComplete calls for a brand-new (user, topic) pair never violate last_viewed_at >= first_viewed_at', async () => {
+    const db = await freshDb('progress_repo_first_complete_race');
+    const userId = await seedUser(db, 'm');
+    const assetId = await seedAsset(db, 'm');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+
+      const results = await Promise.all([repo.markComplete(userId, assetId), repo.markComplete(userId, assetId)]);
+      expect(results).toHaveLength(2);
+
+      const { rows } = await db.client.query(
+        `SELECT * FROM content_item_progress WHERE user_id = $1 AND content_item_id = $2`,
+        [userId, assetId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('COMPLETED');
+      expect(rows[0].completed_at).not.toBeNull();
+      expect(rows[0].last_viewed_at.getTime()).toBeGreaterThanOrEqual(rows[0].first_viewed_at.getTime());
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// Important Finding 2 (Task 8 fix-wave review): F1 added
+// `SET LOCAL lock_timeout = '2s'` around recordView/markComplete's
+// upsert, but nothing proved it was actually applied and actually
+// propagated a real Postgres lock-timeout violation to the caller
+// (rather than, say, hanging indefinitely or being silently swallowed
+// by withLockBoundedTransaction's catch/rethrow). This test holds a
+// conflicting `FOR UPDATE` lock on the referenced content_items row
+// from one connection (uncommitted), then calls recordView from a
+// completely separate connection (the repository's own, acquired
+// internally via pool.connect()) and asserts it rejects with Postgres
+// error code 55P03 (lock_timeout) within a bounded, generous window --
+// proving the 2s timeout is real and reaches the caller, not just
+// present in the SQL text, and that the wait is bounded rather than
+// indefinite.
+describe('ContentItemProgressRepository: F1 lock_timeout actually applies and propagates', () => {
+  it('recordView rejects with 55P03 within a bounded window when the content_items row is already locked FOR UPDATE elsewhere', async () => {
+    const db = await freshDb('progress_repo_lock_timeout');
+    const userId = await seedUser(db, 'n');
+    const assetId = await seedAsset(db, 'n');
+
+    const pool = new Pool({ connectionString: db.url });
+    const holder = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      // Takes a conflicting row lock on content_items(id) and never
+      // commits for the duration of this test -- FOR UPDATE conflicts
+      // with the FOR SHARE migration 0069's trigger takes, so the
+      // repository call below is guaranteed to contend for the same row.
+      await holder.query(`SELECT 1 FROM content_items WHERE id = $1 FOR UPDATE`, [assetId]);
+
+      const repo = createPgContentItemProgressRepository(pool);
+
+      const startedAt = Date.now();
+      let caught: unknown;
+      try {
+        await repo.recordView(userId, assetId);
+      } catch (error) {
+        caught = error;
+      }
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(caught).toMatchObject({ code: '55P03' });
+      // Bounded, not hanging indefinitely: well above a near-zero (i.e.
+      // the timeout actually elapsed, this didn't fail for some other
+      // reason) and well below a sane upper bound (i.e. nothing is
+      // waiting past the 2s lock_timeout plus generous scheduling
+      // slack).
+      expect(elapsedMs).toBeGreaterThan(1000);
+      expect(elapsedMs).toBeLessThan(5000);
+
+      // No row should have been committed by the failed call.
+      const { rows } = await db.client.query(
+        `SELECT 1 FROM content_item_progress WHERE user_id = $1 AND content_item_id = $2`,
+        [userId, assetId],
+      );
+      expect(rows).toHaveLength(0);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+      await pool.end();
+    }
+  }, 10_000);
 });

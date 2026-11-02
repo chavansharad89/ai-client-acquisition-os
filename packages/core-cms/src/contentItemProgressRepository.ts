@@ -36,6 +36,23 @@ import type { ContentItemProgress } from './types';
 // which already defines and exports it, rather than redefining an
 // equivalent interface here) and acquire/release a pinned connection the
 // same way that file's publishReplacementTransaction() does.
+//
+// F3 (Task 8, post-review fix wave, later extended to markComplete):
+// both methods' `last_viewed_at` SET-list entry uses
+// `GREATEST("content_item_progress"."last_viewed_at", now())` instead
+// of a bare `now()`, so two concurrent first-time upserts for the same
+// brand-new (user, topic) pair can never have the ON CONFLICT branch
+// write a last_viewed_at earlier than the other call's INSERT branch
+// just set as first_viewed_at -- which would otherwise violate
+// content_item_progress_last_viewed_after_first (last_viewed_at >=
+// first_viewed_at). This also makes last_viewed_at monotonic (never
+// moves backwards) as a side benefit. Originally applied to recordView
+// only; a follow-up review found the identical race reachable through
+// markComplete's own first-time-call path (e.g. two concurrent
+// first-time markComplete calls, or a first-time recordView racing a
+// first-time markComplete), so the same change was applied there too --
+// nothing else in markComplete's SET list changed: `status` and
+// `completed_at`'s COALESCE pinning are exactly as before.
 
 export interface ContentItemProgressRepository {
   /**
@@ -135,7 +152,7 @@ export function createPgContentItemProgressRepository(sql: SqlPool): ContentItem
                (gen_random_uuid()::text, $1, $2, 'COMPLETED', now(), now(), now(), now(), now())
            ON CONFLICT ("user_id", "content_item_id") DO UPDATE SET
                "status" = 'COMPLETED',
-               "last_viewed_at" = now(),
+               "last_viewed_at" = GREATEST("content_item_progress"."last_viewed_at", now()),
                "completed_at" = COALESCE("content_item_progress"."completed_at", now()),
                "updated_at" = now()
            RETURNING *`,
