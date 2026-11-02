@@ -1,3 +1,4 @@
+import { createPgContentItemProgressRepository } from '@acos/core-cms';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -24,6 +25,16 @@ import { ADMIN_URL, createTempDatabase, serverReachable, type TempDatabase } fro
 //     orderings, proven via explicit cross-transaction sequencing
 //     against two separate `pg` connections -- never a sleep/timeout
 //     heuristic.
+//
+// Covers Task 3 of 7 (ContentItemProgressRepository):
+//   - a concurrent recordView/markComplete pair for the same
+//     (user, topic) converges to a single COMMITTED row, proven against
+//     real concurrent connections from a `pg` Pool (not the in-memory
+//     fake's single-threaded Map) -- see
+//     packages/core-cms/src/contentItemProgressRepository.test.ts for
+//     the repository's other (non-concurrency) unit tests, which run
+//     against the fake per this package's own existing convention for
+//     contentItemRepository.ts.
 
 let reachable = false;
 const open: TempDatabase[] = [];
@@ -390,5 +401,53 @@ describe('content_items node_type vs. content_item_progress: real concurrency (m
     expect(rows[0].node_type).toBe('ASSET');
     expect(rows[0].storage_key).toBe('storage/replaced');
     expect(Number(rows[0].bytes)).toBe(2048);
+  });
+});
+
+// ContentItemProgressRepository real-concurrency proof (Task 3 of 7).
+// Unlike the races above, this does NOT need the lock-wait-barrier
+// pattern (waitUntilBlockedOnLock): `INSERT ... ON CONFLICT (user_id,
+// content_item_id) DO UPDATE` is self-serializing via the unique index
+// migration 0069 creates, with no cross-table race involved. Each
+// statement is its own implicit single-statement transaction, so
+// whichever one's UPDATE actually applies first commits and returns
+// with whatever state existed at that moment -- a call that wins the
+// race can legitimately return a RETURNING row that does not yet
+// reflect the other, still-pending call's effect. What is NOT racy is
+// the FINAL state once both have settled: recordView's SET list never
+// names status/completed_at/first_viewed_at, and markComplete's SET
+// list pins completed_at via COALESCE against the existing row, so
+// neither possible arrival order can leave the row anywhere but
+// COMPLETED with completed_at set exactly once and first_viewed_at
+// untouched -- which is what this test asserts against the real,
+// settled row, not against either individual call's own return value.
+describe('ContentItemProgressRepository: real concurrency (migration 0069)', () => {
+  it('a concurrent recordView and markComplete for the same user/topic converge to one COMPLETED row without disturbing first_viewed_at', async () => {
+    const db = await freshDb('progress_repo_concurrency');
+    const userId = await seedUser(db, 'k');
+    const assetId = await seedAsset(db, 'k');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+
+      // Seed sequentially first, capturing the baseline first_viewed_at
+      // the race below must not disturb.
+      const seeded = await repo.recordView(userId, assetId);
+      const baselineFirstViewedAt = seeded.firstViewedAt;
+
+      await Promise.all([repo.recordView(userId, assetId), repo.markComplete(userId, assetId)]);
+
+      const { rows } = await db.client.query(
+        `SELECT * FROM content_item_progress WHERE user_id = $1 AND content_item_id = $2`,
+        [userId, assetId],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('COMPLETED');
+      expect(rows[0].completed_at).not.toBeNull();
+      expect(rows[0].first_viewed_at).toEqual(baselineFirstViewedAt);
+    } finally {
+      await pool.end();
+    }
   });
 });

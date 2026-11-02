@@ -30,6 +30,11 @@ export type {
 export { fakeContentItemRepository } from './testing/fakeContentItemRepository';
 export { FakeUniqueViolationError } from './testing/fakeContentItemRepository';
 
+export { createPgContentItemProgressRepository } from './contentItemProgressRepository';
+export type { ContentItemProgressRepository } from './contentItemProgressRepository';
+export type { ContentItemProgress } from './types';
+export { fakeContentItemProgressRepository } from './testing/fakeContentItemProgressRepository';
+
 export { publishReplacementTransaction } from './contentReplacementTransaction';
 export type { SqlPool, PublishReplacementInput } from './contentReplacementTransaction';
 

@@ -1,5 +1,6 @@
 import {
   createPgCmsAdminRepository,
+  createPgContentItemProgressRepository,
   createPgContentItemRepository,
   createPgPlanDisplayNameRepository,
   createPgUploadSessionRepository,
@@ -47,6 +48,12 @@ import { getPool } from './db';
 // requires it; completeAssetUpload() uses it, when present, to consume
 // the matching session row on success.
 //
+// `contentItemProgress` was added for the Learning Progress feature's
+// view/complete routes (Task 4) -- `recordView`/`markComplete` back the
+// per-topic progress tracking the roadmap UI reads, independent of
+// `contentItems` (which only models the hierarchy/lifecycle, not a
+// given user's progress through it).
+//
 // `pool` was added for the publish-replacement route
 // (apps/web/app/api/cms/admin/assets/publish-replacement) — the only
 // caller that needs it. `publishReplacement`/`publishReplacementTransaction`
@@ -61,6 +68,7 @@ export function commerceRepositories() {
     identity: createPgIdentityRepository(sql),
     subscriptionPeriods: createPgSubscriptionPeriodRepository(sql),
     contentItems: createPgContentItemRepository(sql),
+    contentItemProgress: createPgContentItemProgressRepository(sql),
     cmsAdmins: createPgCmsAdminRepository(sql),
     planDisplayNames: createPgPlanDisplayNameRepository(sql),
     storage: getAssetStorage(),

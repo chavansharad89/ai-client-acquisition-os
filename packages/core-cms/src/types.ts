@@ -120,6 +120,30 @@ export interface NewAssetContentItem {
 export type NewContentItem = NewContainerContentItem | NewAssetContentItem;
 
 /**
+ * `content_item_progress` (migration 0069, Learning Progress) -- one row
+ * per (user, ASSET-leaf topic), recording whether a signed-in customer
+ * has viewed or completed a CMS roadmap topic. `contentItemId` always
+ * references an `ASSET` `content_items` row, never a `CONTAINER`
+ * (enforced by the DB's `content_item_progress_targets_asset` trigger,
+ * not by this type). `status` only ever moves `IN_PROGRESS` ->
+ * `COMPLETED`, never back (Product Owner decision -- no
+ * un-completion path); the DB's `content_item_progress_completed_consistency`
+ * CHECK ties `status` and `completedAt` together so the two can never
+ * disagree.
+ */
+export interface ContentItemProgress {
+  id: string;
+  userId: string;
+  contentItemId: string;
+  status: 'IN_PROGRESS' | 'COMPLETED';
+  firstViewedAt: Date;
+  lastViewedAt: Date;
+  completedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
  * Input for creating a pending-replacement row (CMS-PO-010(R2) Phase 2):
  * an ordinary ASSET/DRAFT leaf that additionally carries
  * `replacesContentItemId`. Deliberately a separate type from
