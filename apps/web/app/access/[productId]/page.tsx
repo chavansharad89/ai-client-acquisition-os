@@ -6,11 +6,12 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 
 
+import { CourseDetailView } from '../../../components/access/CourseDetailView';
 import { LearningPathSelection } from '../../../components/access/LearningPathSelection';
 import { ProductRoadmap } from '../../../components/access/ProductRoadmap';
 import { RepositorySelection } from '../../../components/access/RepositorySelection';
 import { TopicDetailView } from '../../../components/access/TopicDetailView';
-import { learningPaths, resolvePathParam, resolveTopicParam } from '../../../components/access/topicNavigation';
+import { flattenTopics, learningPaths, resolvePathParam, resolveTopicParam } from '../../../components/access/topicNavigation';
 import { AppShell } from '../../../components/app-shell/AppShell';
 import { inter } from '../../../lib/fonts';
 import { buildContentTree, type ContentTreeNode } from '../../../src/cms-admin/contentTree';
@@ -67,15 +68,51 @@ const PRO_PRODUCT_ID: ProductId = 'ai_freelancing_499';
 
 // Shared by the Plus (path-scoped) and Pro/Max (whole-tree) branches
 // below so the ?topic= resolution logic is written once.
-function renderRoadmapOrTopic(
+//
+// CMS-PO-016 (supersedes CMS-PO-011(A)/(B) for the resolved-single-path
+// case only, per explicit 2026-11-18 authorization — see
+// CourseDetailView.tsx's own header comment): when `selectedPath` is
+// given (a genuinely resolved top-level CONTAINER, never inferred from
+// `tree`'s shape), the redesigned curriculum view renders instead of the
+// Roadmap/Topic-View toggle. The whole-tree fallback (`selectedPath`
+// omitted — Pro's bare-topic deep link, and any other CMS-eligible
+// product) is untouched, exactly ProductRoadmap as before.
+//
+// 2026-11-18 (real progress wiring, same-day follow-up): when
+// `selectedPath` is given, this also reads that user's real
+// `content_item_progress` rows for this path's lessons
+// (Learning Progress Task 3's `listForUser`, cherry-picked from
+// `feature/learning-progress` — see CourseDetailView.tsx's header
+// comment) and passes the real completed-id set down. Nothing is
+// written here; writes happen from TopicDetailView (view) and its
+// "Mark complete" action (complete).
+async function renderRoadmapOrTopic(
   tree: ContentTreeNode[],
   productId: string,
   displayName: string,
   topicParam: string | undefined,
+  selectedPath?: ContentTreeNode | null,
+  userId?: string,
 ) {
   const selectedTopic = resolveTopicParam(tree, topicParam);
   if (selectedTopic) {
     return <TopicDetailView tree={tree} productId={productId} displayName={displayName} topic={selectedTopic} />;
+  }
+  if (selectedPath && userId) {
+    const lessonIds = flattenTopics(selectedPath.children).map((lesson) => lesson.id);
+    const { contentItemProgress } = commerceRepositories();
+    const progress = await contentItemProgress.listForUser(userId, lessonIds);
+    const completedLessonIds = new Set(
+      progress.filter((row) => row.status === 'COMPLETED').map((row) => row.contentItemId),
+    );
+    return (
+      <CourseDetailView
+        path={selectedPath}
+        productId={productId}
+        displayName={displayName}
+        completedLessonIds={completedLessonIds}
+      />
+    );
   }
   return <ProductRoadmap tree={tree} productId={productId} displayName={displayName} />;
 }
@@ -164,12 +201,12 @@ export default async function ProductAccessPage({
   const maxStatus = await getMaxSubscriptionStatus(access.context.userId);
   // Captured locally — TypeScript cannot carry the `access.granted`
   // narrowing established above into the nested renderContent() closure.
-  const { customerEmail, purchased } = access.context;
+  const { customerEmail, purchased, userId } = access.context;
 
   // Same branching this page always had, just captured into one value
   // instead of four early returns, so there is a single wrap point for
   // the AppShell below — no conditional logic here was changed.
-  function renderContent(): JSX.Element {
+  async function renderContent(): Promise<JSX.Element> {
     if (cmsTree) {
       // A repeated ?topic= (or ?path=) key arrives as a string[], not a
       // string — the `typeof === 'string'` guard intentionally treats
@@ -188,7 +225,7 @@ export default async function ProductAccessPage({
             <LearningPathSelection paths={learningPaths(cmsTree)} productId={product.id} displayName={displayName} />
           );
         }
-        return renderRoadmapOrTopic([selectedPath], product.id, displayName, topicParam);
+        return renderRoadmapOrTopic([selectedPath], product.id, displayName, topicParam, selectedPath, userId);
       }
 
       if (product.id === PRO_PRODUCT_ID) {
@@ -207,7 +244,14 @@ export default async function ProductAccessPage({
           );
         }
         const selectedPath = resolvePathParam(cmsTree, pathParam);
-        return renderRoadmapOrTopic(selectedPath ? [selectedPath] : cmsTree, product.id, displayName, topicParam);
+        return renderRoadmapOrTopic(
+          selectedPath ? [selectedPath] : cmsTree,
+          product.id,
+          displayName,
+          topicParam,
+          selectedPath,
+          userId,
+        );
       }
 
       return renderRoadmapOrTopic(cmsTree, product.id, displayName, topicParam);
@@ -224,10 +268,12 @@ export default async function ProductAccessPage({
     return renderLibraryPage(displayName, legacyItems);
   }
 
+  const content = await renderContent();
+
   return (
     <div className={`${inter.variable} font-sans`}>
       <AppShell email={customerEmail} purchased={purchased} maxStatus={maxStatus}>
-        {renderContent()}
+        {content}
       </AppShell>
     </div>
   );

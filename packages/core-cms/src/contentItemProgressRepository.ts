@@ -71,6 +71,16 @@ export interface ContentItemProgressRepository {
    * once set.
    */
   markComplete(userId: string, contentItemId: string): Promise<ContentItemProgress>;
+
+  /**
+   * `userId`'s progress rows among `contentItemIds` only — the read side
+   * the plan's "future read API" note described: a plain filtered read,
+   * never a stored or computed percentage. Callers aggregate (counts,
+   * percentages, per-lesson completion) over the returned rows
+   * themselves. Returns `[]` for an empty `contentItemIds` (never "every
+   * row for this user").
+   */
+  listForUser(userId: string, contentItemIds: readonly string[]): Promise<ContentItemProgress[]>;
 }
 
 interface ContentItemProgressRow {
@@ -160,6 +170,15 @@ export function createPgContentItemProgressRepository(sql: SqlPool): ContentItem
         );
         return toContentItemProgress(rows[0] as ContentItemProgressRow);
       });
+    },
+
+    async listForUser(userId, contentItemIds) {
+      if (contentItemIds.length === 0) return [];
+      const { rows } = await sql.query(
+        `SELECT * FROM "content_item_progress" WHERE "user_id" = $1 AND "content_item_id" = ANY($2::text[])`,
+        [userId, contentItemIds],
+      );
+      return (rows as ContentItemProgressRow[]).map(toContentItemProgress);
     },
   };
 }

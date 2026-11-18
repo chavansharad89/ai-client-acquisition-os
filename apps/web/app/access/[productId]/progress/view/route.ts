@@ -57,14 +57,13 @@ export async function POST(request: NextRequest, { params }: { params: { product
   try {
     const userId = await requireUser(identity, readSessionToken(request));
 
-    const rateLimit = await checkLimits([{ identifier: userId, policy: PROGRESS_VIEW_USER_POLICY }]);
-    if (!rateLimit.allowed) {
-      return NextResponse.json(
-        { error: 'Too many requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
-        { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
-      );
-    }
-
+    // Independent security review (2026-11-18, L-2): Content-Type/Origin
+    // are checked BEFORE the rate limit, not after — neither check
+    // depends on the content item or costs a query, so a same-site
+    // request with a wrong Content-Type (which every legitimate caller
+    // already sends correctly) is rejected for free, instead of also
+    // spending the caller's rate-limit budget on a request that was
+    // always going to be rejected.
     const contentType = request.headers.get('content-type');
     if (!contentType || (contentType.split(';')[0] ?? '').trim().toLowerCase() !== 'application/json') {
       return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
@@ -72,6 +71,14 @@ export async function POST(request: NextRequest, { params }: { params: { product
     const origin = request.headers.get('origin');
     if (origin !== null && origin !== new URL(loadEnv().APP_BASE_URL).origin) {
       return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+
+    const rateLimit = await checkLimits([{ identifier: userId, policy: PROGRESS_VIEW_USER_POLICY }]);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
+        { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
+      );
     }
 
     let body: unknown = null;

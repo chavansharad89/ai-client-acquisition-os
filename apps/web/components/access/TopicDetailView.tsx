@@ -1,9 +1,11 @@
 'use client';
 
 import Link from 'next/link';
+import { useEffect } from 'react';
 
 import type { ContentTreeNode } from '../../src/cms-admin/contentTree';
 
+import { MarkLessonComplete } from './MarkLessonComplete';
 import { TopicDetails } from './TopicDetails';
 import { ancestorPath, getAdjacentTopicIds } from './topicNavigation';
 
@@ -16,6 +18,14 @@ import { ancestorPath, getAdjacentTopicIds } from './topicNavigation';
 // guarantees this), so TopicDetails' CONTAINER branch — the only branch
 // that calls onSelectChild — is unreachable here; onSelectChild is a
 // stable no-op.
+//
+// 2026-11-18: records a real "view" of this topic (content_item_progress,
+// Learning Progress Task 4's POST .../progress/view, cherry-picked from
+// `feature/learning-progress`) on mount — fire-and-forget, never blocks
+// or affects rendering; a failure (e.g. offline) is swallowed, matching
+// this being passive tracking, not a user-facing action. This is the
+// only write this page performs automatically; marking a lesson
+// COMPLETE is always an explicit click (MarkLessonComplete below).
 export function TopicDetailView({
   tree,
   productId,
@@ -29,6 +39,14 @@ export function TopicDetailView({
 }) {
   const ancestors = ancestorPath(tree, topic.id);
   const { prevId, nextId } = getAdjacentTopicIds(tree, topic.id);
+
+  useEffect(() => {
+    fetch(`/access/${productId}/progress/view`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contentItemId: topic.id }),
+    }).catch(() => undefined);
+  }, [productId, topic.id]);
 
   return (
     <main id="main" className="shell-wide">
@@ -44,6 +62,7 @@ export function TopicDetailView({
           <Link href={`/access/${productId}`}>← Back to course overview</Link>
         </p>
         <TopicDetails node={topic} productId={productId} onSelectChild={() => {}} />
+        <MarkLessonComplete productId={productId} contentItemId={topic.id} />
         <div className="topic-nav">
           {prevId ? (
             <Link className="btn btn-secondary" href={`/access/${productId}?topic=${prevId}`}>

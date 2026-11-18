@@ -9,7 +9,13 @@ process.env.DOWNLOAD_GRANT_SECRET ??= 'e'.repeat(48);
 process.env.GOOGLE_PLACES_API_KEY ??= 'places-key-placeholder-not-real';
 
 import { getProduct, type ProductId } from '@acos/catalog';
-import { buildAssetStorageKey, createAsset, createContainer, fakeContentItemRepository } from '@acos/core-cms';
+import {
+  buildAssetStorageKey,
+  createAsset,
+  createContainer,
+  fakeContentItemProgressRepository,
+  fakeContentItemRepository,
+} from '@acos/core-cms';
 import { funnelStateFor } from '@acos/core-entitlements';
 import { fakeSubscriptionPeriodRepository, type SubscriptionPeriod } from '@acos/core-subscriptions';
 import React from 'react';
@@ -59,9 +65,10 @@ vi.mock('../../../src/server/customerDisplayName', () => ({
 
 let contentItems: ReturnType<typeof fakeContentItemRepository>;
 let subscriptionPeriods: ReturnType<typeof fakeSubscriptionPeriodRepository>;
+let contentItemProgress: ReturnType<typeof fakeContentItemProgressRepository>;
 
 vi.mock('../../../src/server/commerceRepositories', () => ({
-  commerceRepositories: () => ({ contentItems, subscriptionPeriods }),
+  commerceRepositories: () => ({ contentItems, subscriptionPeriods, contentItemProgress }),
 }));
 
 // next/font/google's real export needs the Next.js compiler's own
@@ -121,6 +128,7 @@ beforeEach(() => {
   state.resolution = null;
   contentItems = fakeContentItemRepository();
   subscriptionPeriods = fakeSubscriptionPeriodRepository();
+  contentItemProgress = fakeContentItemProgressRepository();
   delete process.env.CMS_ACCESS_CUTOVER_ENABLED;
   vi.resetModules();
 });
@@ -430,7 +438,7 @@ describe('/access/[productId] — CMS-PO-015 Plus route regression tests (F-01, 
     // The selected path itself still resolves correctly through the real
     // route -- this isn't only a selection-page string check.
     const selectedHtml = await renderProduct('ai_income_99', { path: pathA.id });
-    expect(selectedHtml).toContain('Roadmap');
+    expect(selectedHtml).toContain('Course Content');
     expect(selectedHtml).toContain('Path A topic');
   });
 
@@ -517,7 +525,7 @@ describe('/access/[productId] — CMS-PO-015 Plus route regression tests (F-01, 
     // Existing, valid Plus selection/navigation behavior is unaffected
     // alongside the bypass attempts above.
     const validHtml = await renderProduct('ai_income_99', { path: validPath.id });
-    expect(validHtml).toContain('Roadmap');
+    expect(validHtml).toContain('Course Content');
     expect(validHtml).toContain('Valid Path topic');
   });
 });
@@ -939,10 +947,60 @@ describe('/access/[productId] — Learning Path Selection (CMS-PO-014, Plus only
     await contentItems.setStatus(assetB.id, 'PUBLISHED');
 
     const html = await renderProduct('ai_income_99', { path: pathA.id });
-    expect(html).toContain('Roadmap');
+    expect(html).toContain('Course Content');
     expect(html).toContain('Path A');
     expect(html).not.toContain('Choose a learning path');
     expect(html).not.toContain('Path B');
+  });
+
+  it('reflects this user\'s real content_item_progress rows for the selected path\'s lessons, never a fabricated percentage (2026-11-18 progress wiring)', async () => {
+    process.env.CMS_ACCESS_CUTOVER_ENABLED = 'true';
+    grant(['ai_income_99'], 'user-progress-1');
+    const pathA = await createContainer(
+      { contentItems },
+      { owningProductId: 'ai_income_99', parentId: null, title: 'Path A', orderIndex: 0 },
+    );
+    await contentItems.setStatus(pathA.id, 'PUBLISHED');
+    const assetA = await createAsset(
+      { contentItems },
+      {
+        owningProductId: 'ai_income_99',
+        parentId: pathA.id,
+        title: 'Path A topic one',
+        assetKind: 'pdf',
+        storageKey: buildAssetStorageKey('ai_income_99', 'seg-1', 'pdf'),
+        bytes: '1024',
+      },
+    );
+    await contentItems.setStatus(assetA.id, 'PUBLISHED');
+    const assetB = await createAsset(
+      { contentItems },
+      {
+        owningProductId: 'ai_income_99',
+        parentId: pathA.id,
+        title: 'Path A topic two',
+        assetKind: 'pdf',
+        storageKey: buildAssetStorageKey('ai_income_99', 'seg-2', 'pdf'),
+        bytes: '1024',
+      },
+    );
+    await contentItems.setStatus(assetB.id, 'PUBLISHED');
+
+    // No progress yet: the page must show a real, honest 0%.
+    const beforeHtml = await renderProduct('ai_income_99', { path: pathA.id });
+    expect(beforeHtml).toContain('0% complete (0 of 2 lessons)');
+
+    // Another user's progress on the same lessons must never leak in.
+    await contentItemProgress.markComplete('some-other-user', assetA.id);
+
+    const stillBeforeHtml = await renderProduct('ai_income_99', { path: pathA.id });
+    expect(stillBeforeHtml).toContain('0% complete (0 of 2 lessons)');
+
+    await contentItemProgress.markComplete('user-progress-1', assetA.id);
+
+    const afterHtml = await renderProduct('ai_income_99', { path: pathA.id });
+    expect(afterHtml).toContain('50% complete (1 of 2 lessons)');
+    expect(afterHtml).toContain('/access/ai_income_99?path=' + pathA.id + '&amp;topic=' + assetB.id);
   });
 
   it('renders the dedicated TopicDetailView for a valid ?path= and ?topic= together — the successful Plus navigation flow (independent-review Finding 2)', async () => {
@@ -1072,7 +1130,7 @@ describe('/access/[productId] — Learning Path Selection (CMS-PO-014, Plus only
     await contentItems.setStatus(assetB.id, 'PUBLISHED');
 
     const html = await renderProduct('ai_income_99', { path: pathA.id, topic: assetB.id });
-    expect(html).toContain('Roadmap');
+    expect(html).toContain('Course Content');
     expect(html).not.toContain('Choose a learning path');
     expect(html).not.toContain('Back to course overview');
   });
@@ -1208,7 +1266,7 @@ describe('/access/[productId] — Repository Selection (Pro)', () => {
     await contentItems.setStatus(repoB.id, 'PUBLISHED');
 
     const html = await renderProduct('ai_freelancing_499', { path: repoA.id });
-    expect(html).toContain('Roadmap');
+    expect(html).toContain('Course Content');
     expect(html).toContain('Pro Repo A');
     expect(html).not.toContain('Pro Repo B');
     expect(html).not.toContain('Git Repositories');

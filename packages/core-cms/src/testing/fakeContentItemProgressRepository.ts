@@ -99,5 +99,11 @@ export function fakeContentItemProgressRepository(): ContentItemProgressReposito
       rows.set(k, updated);
       return updated;
     },
+
+    async listForUser(userId, contentItemIds) {
+      if (contentItemIds.length === 0) return [];
+      const idSet = new Set(contentItemIds);
+      return [...rows.values()].filter((row) => row.userId === userId && idSet.has(row.contentItemId));
+    },
   };
 }

@@ -65,4 +65,42 @@ describe('ContentItemProgressRepository (content_item_progress upserts)', () => 
     expect(second.completedAt).toEqual(first.completedAt);
     expect(repo.rows.size).toBe(1);
   });
+
+  // listForUser (read side, Learning Progress plan's "future read API,
+  // when authorized" — now authorized for the course detail page's
+  // real Continue Learning / Your Progress UI). A plain filtered read,
+  // never a stored/computed percentage: callers aggregate it themselves.
+  describe('listForUser', () => {
+    it('returns only this user\'s rows, limited to the given contentItemIds', async () => {
+      const repo = fakeContentItemProgressRepository();
+      await repo.markComplete('user_5', 'asset_5');
+      await repo.recordView('user_5', 'asset_6');
+      await repo.markComplete('user_5', 'asset_not_requested');
+      await repo.markComplete('other_user', 'asset_5'); // different user, same asset -- must not leak in
+
+      const rows = await repo.listForUser('user_5', ['asset_5', 'asset_6']);
+
+      expect(rows).toHaveLength(2);
+      expect(rows.map((r) => r.contentItemId).sort()).toEqual(['asset_5', 'asset_6']);
+      expect(rows.every((r) => r.userId === 'user_5')).toBe(true);
+    });
+
+    it('returns an empty array when the user has no progress on any of the given ids', async () => {
+      const repo = fakeContentItemProgressRepository();
+      await repo.recordView('user_6', 'asset_unrelated');
+
+      const rows = await repo.listForUser('user_6', ['asset_7', 'asset_8']);
+
+      expect(rows).toEqual([]);
+    });
+
+    it('returns an empty array for an empty contentItemIds list, without matching every row', async () => {
+      const repo = fakeContentItemProgressRepository();
+      await repo.markComplete('user_7', 'asset_9');
+
+      const rows = await repo.listForUser('user_7', []);
+
+      expect(rows).toEqual([]);
+    });
+  });
 });

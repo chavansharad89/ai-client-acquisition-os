@@ -40,14 +40,9 @@ export async function POST(request: NextRequest, { params }: { params: { product
   try {
     const userId = await requireUser(identity, readSessionToken(request));
 
-    const rateLimit = await checkLimits([{ identifier: userId, policy: PROGRESS_COMPLETE_USER_POLICY }]);
-    if (!rateLimit.allowed) {
-      return NextResponse.json(
-        { error: 'Too many requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
-        { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
-      );
-    }
-
+    // Independent security review (2026-11-18, L-2): see the sibling
+    // .../progress/view/route.ts's identical comment — Content-Type/
+    // Origin checked before spending the rate-limit budget.
     const contentType = request.headers.get('content-type');
     if (!contentType || (contentType.split(';')[0] ?? '').trim().toLowerCase() !== 'application/json') {
       return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
@@ -55,6 +50,14 @@ export async function POST(request: NextRequest, { params }: { params: { product
     const origin = request.headers.get('origin');
     if (origin !== null && origin !== new URL(loadEnv().APP_BASE_URL).origin) {
       return NextResponse.json({ error: 'Not found', code: 'NOT_FOUND' }, { status: 404 });
+    }
+
+    const rateLimit = await checkLimits([{ identifier: userId, policy: PROGRESS_COMPLETE_USER_POLICY }]);
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
+        { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
+      );
     }
 
     let body: unknown = null;

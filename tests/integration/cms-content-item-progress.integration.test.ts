@@ -609,6 +609,52 @@ describe('ContentItemProgressRepository: sequential completion invariants agains
   });
 });
 
+describe('ContentItemProgressRepository: listForUser against real Postgres', () => {
+  it('returns only this user\'s rows among the given ids, via the real ANY($2::text[]) query', async () => {
+    const db = await freshDb('progress_repo_list_for_user');
+    const userId = await seedUser(db, 'q');
+    const otherUserId = await seedUser(db, 'q2');
+    const assetA = await seedAsset(db, 'q_a');
+    const assetB = await seedAsset(db, 'q_b');
+    const assetNotRequested = await seedAsset(db, 'q_c');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+      await repo.markComplete(userId, assetA);
+      await repo.recordView(userId, assetB);
+      await repo.markComplete(userId, assetNotRequested);
+      await repo.markComplete(otherUserId, assetA);
+
+      const rows = await repo.listForUser(userId, [assetA, assetB]);
+
+      expect(rows).toHaveLength(2);
+      expect(rows.map((r) => r.contentItemId).sort()).toEqual([assetA, assetB].sort());
+      expect(rows.every((r) => r.userId === userId)).toBe(true);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('returns an empty array for an empty contentItemIds list', async () => {
+    const db = await freshDb('progress_repo_list_for_user_empty');
+    const userId = await seedUser(db, 'r');
+    const assetId = await seedAsset(db, 'r');
+
+    const pool = new Pool({ connectionString: db.url });
+    try {
+      const repo = createPgContentItemProgressRepository(pool);
+      await repo.markComplete(userId, assetId);
+
+      const rows = await repo.listForUser(userId, []);
+
+      expect(rows).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
 // Important Finding 2 (Task 8 fix-wave review): F1 added
 // `SET LOCAL lock_timeout = '2s'` around recordView/markComplete's
 // upsert, but nothing proved it was actually applied and actually
