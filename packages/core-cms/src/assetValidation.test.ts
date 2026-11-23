@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildAssetStorageKey,
   MAX_ASSET_BYTES,
+  MAX_TEXT_ASSET_BYTES,
   parseAssetStorageKey,
   validateAssetCandidate,
 } from './assetValidation';
@@ -18,6 +19,9 @@ const APPROVED: ReadonlyArray<{ extension: string; contentType: string }> = [
   { extension: 'png', contentType: 'image/png' },
   { extension: 'webp', contentType: 'image/webp' },
   { extension: 'mp4', contentType: 'video/mp4' },
+  // CMS-PO-018-STAGE3-TEXT-ASSET-001 (Option D, approved 2026-11-22):
+  { extension: 'txt', contentType: 'text/plain' },
+  { extension: 'md', contentType: 'text/markdown' },
 ];
 
 describe('validateAssetCandidate (CMS-PO-010(R2) basic validation)', () => {
@@ -67,6 +71,69 @@ describe('validateAssetCandidate (CMS-PO-010(R2) basic validation)', () => {
     expect(() =>
       validateAssetCandidate({ extension: 'pdf', contentType: 'application/pdf', bytes: 10.5 }),
     ).toThrow(/positive integer/);
+  });
+});
+
+describe('text assets (txt/md) -- CMS-PO-018-STAGE3-TEXT-ASSET-001, Option D', () => {
+  it('accepts .md with the legacy text/x-markdown MIME type too', () => {
+    expect(() => validateAssetCandidate({ extension: 'md', contentType: 'text/x-markdown', bytes: 1024 })).not.toThrow();
+  });
+
+  it('rejects .md declared as text/plain -- the extension/MIME binding stays strict even though some OSes report .md this way', () => {
+    expect(() => validateAssetCandidate({ extension: 'md', contentType: 'text/plain', bytes: 1024 })).toThrow(
+      /does not match extension/,
+    );
+  });
+
+  it('rejects .txt declared as text/markdown', () => {
+    expect(() => validateAssetCandidate({ extension: 'txt', contentType: 'text/markdown', bytes: 1024 })).toThrow(
+      /does not match extension/,
+    );
+  });
+
+  it('rejects a .txt/.md MIME type smuggled onto an unrelated extension', () => {
+    expect(() => validateAssetCandidate({ extension: 'pdf', contentType: 'text/plain', bytes: 1024 })).toThrow(
+      /does not match extension/,
+    );
+  });
+
+  it('rejects an empty (zero-byte) .txt file, same as every other type', () => {
+    expect(() => validateAssetCandidate({ extension: 'txt', contentType: 'text/plain', bytes: 0 })).toThrow(
+      /positive integer/,
+    );
+  });
+
+  it('rejects an empty (zero-byte) .md file, same as every other type', () => {
+    expect(() => validateAssetCandidate({ extension: 'md', contentType: 'text/markdown', bytes: 0 })).toThrow(
+      /positive integer/,
+    );
+  });
+
+  it('accepts a .txt file at exactly the 5MB text ceiling (inclusive boundary)', () => {
+    expect(() =>
+      validateAssetCandidate({ extension: 'txt', contentType: 'text/plain', bytes: MAX_TEXT_ASSET_BYTES }),
+    ).not.toThrow();
+  });
+
+  it('rejects a .md file one byte over the 5MB text ceiling', () => {
+    expect(() =>
+      validateAssetCandidate({ extension: 'md', contentType: 'text/markdown', bytes: MAX_TEXT_ASSET_BYTES + 1 }),
+    ).toThrow(/exceeds the 5242880-byte maximum for 'md'/);
+  });
+
+  it('rejects a .txt file sized between the text ceiling and the general 500MB ceiling -- proving the lower limit actually applies, not just the general one', () => {
+    const sizeBetween = MAX_TEXT_ASSET_BYTES + 1024;
+    expect(sizeBetween).toBeLessThan(MAX_ASSET_BYTES);
+    expect(() => validateAssetCandidate({ extension: 'txt', contentType: 'text/plain', bytes: sizeBetween })).toThrow(
+      /exceeds the 5242880-byte maximum for 'txt'/,
+    );
+  });
+
+  it('a PDF of that same in-between size is still accepted -- the lower ceiling is text-specific, not global', () => {
+    const sizeBetween = MAX_TEXT_ASSET_BYTES + 1024;
+    expect(() =>
+      validateAssetCandidate({ extension: 'pdf', contentType: 'application/pdf', bytes: sizeBetween }),
+    ).not.toThrow();
   });
 });
 

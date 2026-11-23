@@ -30,6 +30,7 @@
     "@acos/core-service-profile": "workspace:*",
     "@acos/core-subscriptions": "workspace:*",
     "@acos/core-reconciliation": "workspace:*",
+    "@acos/core-tutoring": "workspace:*",
     "@acos/db": "workspace:*",
     "@acos/db-index-deploy": "workspace:*",
     "@acos/rate-limit": "workspace:*",

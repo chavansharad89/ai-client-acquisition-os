@@ -1,0 +1,21 @@
+{
+  "name": "@acos/core-tutoring",
+  "version": "0.1.0",
+  "private": true,
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "echo 'no integration tests in Stage 2 scope (no real inference authorized)' && exit 0"
+  },
+  "dependencies": {
+    "@acos/core-cms": "workspace:*",
+    "@acos/core-subscriptions": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "vitest": "^2.0.0"
+  }
+}

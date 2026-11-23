@@ -89,6 +89,9 @@ importers:
       '@acos/core-subscriptions':
         specifier: workspace:*
         version: link:../../packages/core-subscriptions
+      '@acos/core-tutoring':
+        specifier: workspace:*
+        version: link:../../packages/core-tutoring
       '@acos/db':
         specifier: workspace:*
         version: link:../../packages/db
@@ -785,6 +788,22 @@ importers:
         specifier: ^2.0.0
         version: 2.1.9(@types/node@22.20.2)(jsdom@24.1.3)(lightningcss@1.32.0)
 
+  packages/core-tutoring:
+    dependencies:
+      '@acos/core-cms':
+        specifier: workspace:*
+        version: link:../core-cms
+      '@acos/core-subscriptions':
+        specifier: workspace:*
+        version: link:../core-subscriptions
+    devDependencies:
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.2)(jsdom@24.1.3)(lightningcss@1.32.0)
+
   packages/db:
     dependencies:
       '@prisma/adapter-pg':
@@ -918,6 +937,9 @@ importers:
       '@acos/core-subscriptions':
         specifier: workspace:*
         version: link:../packages/core-subscriptions
+      '@acos/core-tutoring':
+        specifier: workspace:*
+        version: link:../packages/core-tutoring
       '@acos/db':
         specifier: workspace:*
         version: link:../packages/db

@@ -274,6 +274,80 @@ describe('completeAssetUpload -- new asset', () => {
   });
 });
 
+describe('completeAssetUpload -- text lessons (CMS-PO-018-STAGE3-TEXT-ASSET-001, Option D)', () => {
+  it('creates a DRAFT ASSET from a valid .md upload, through the unmodified existing pipeline', async () => {
+    const contentItems = fakeContentItemRepository();
+    const storage = fakeAssetStorage();
+    storage.simulateUpload('cms/ai_income_99/assets/lesson.md', { bytes: 2048, contentType: 'text/markdown' });
+
+    const created = await completeAssetUpload(
+      { contentItems, storage },
+      { storageKey: 'cms/ai_income_99/assets/lesson.md', owningProductId: 'ai_income_99', parentId: null, title: 'Intro Lesson' },
+    );
+
+    expect(created.nodeType).toBe('ASSET');
+    expect(created.status).toBe('DRAFT'); // same default as every other asset kind -- no branching on assetKind anywhere in this path
+    expect(created.assetKind).toBe('md');
+    expect(created.storageKey).toBe('cms/ai_income_99/assets/lesson.md');
+  });
+
+  it('creates a DRAFT ASSET from a valid .txt upload', async () => {
+    const contentItems = fakeContentItemRepository();
+    const storage = fakeAssetStorage();
+    storage.simulateUpload('cms/ai_income_99/assets/lesson.txt', { bytes: 512, contentType: 'text/plain' });
+
+    const created = await completeAssetUpload(
+      { contentItems, storage },
+      { storageKey: 'cms/ai_income_99/assets/lesson.txt', owningProductId: 'ai_income_99', parentId: null, title: 'Plain Lesson' },
+    );
+
+    expect(created.assetKind).toBe('txt');
+    expect(created.status).toBe('DRAFT');
+  });
+
+  it('rejects a .md upload whose actual uploaded object exceeds the text-specific 5MB ceiling, even if a PDF of that size would be fine', async () => {
+    const contentItems = fakeContentItemRepository();
+    const storage = fakeAssetStorage();
+    storage.simulateUpload('cms/ai_income_99/assets/huge.md', { bytes: 6 * 1024 * 1024, contentType: 'text/markdown' });
+    await expect(
+      completeAssetUpload(
+        { contentItems, storage },
+        { storageKey: 'cms/ai_income_99/assets/huge.md', owningProductId: 'ai_income_99', parentId: null, title: 'Too Big' },
+      ),
+    ).rejects.toThrow(/exceeds the 5242880-byte maximum for 'md'/);
+  });
+
+  it('a text lesson replacement follows the identical replace-in-place flow as a PDF replacement', async () => {
+    const v1 = liveAsset({ assetKind: 'md', storageKey: 'cms/ai_income_99/assets/live-asset-1.md' });
+    const contentItems = fakeContentItemRepository([v1]);
+    const storage = fakeAssetStorage();
+    storage.simulateUpload('cms/ai_income_99/assets/v2.md', { bytes: 2000, contentType: 'text/markdown' });
+
+    const v2 = await completeAssetUpload(
+      { contentItems, storage },
+      { storageKey: 'cms/ai_income_99/assets/v2.md', replacesContentItemId: v1.id },
+    );
+
+    expect(v2.replacesContentItemId).toBe(v1.id);
+    expect(v2.status).toBe('DRAFT');
+    expect(v2.assetKind).toBe('md');
+
+    const stillLive = await contentItems.findById(v1.id);
+    expect(stillLive?.status).toBe('PUBLISHED'); // unchanged while the replacement is pending -- same guarantee as every other asset kind
+    expect(stillLive?.storageKey).toBe(v1.storageKey);
+  });
+
+  it('rejects a replacement .txt upload over the text-specific size ceiling, same as a new upload would be', async () => {
+    const v1 = liveAsset({ assetKind: 'txt', storageKey: 'cms/ai_income_99/assets/live-asset-1.txt' });
+    const contentItems = fakeContentItemRepository([v1]);
+    const storage = fakeAssetStorage();
+    storage.simulateUpload('cms/ai_income_99/assets/v2.txt', { bytes: 6 * 1024 * 1024, contentType: 'text/plain' });
+    await expect(
+      completeAssetUpload({ contentItems, storage }, { storageKey: 'cms/ai_income_99/assets/v2.txt', replacesContentItemId: v1.id }),
+    ).rejects.toThrow(/exceeds the 5242880-byte maximum for 'txt'/);
+  });
+});
+
 describe('completeAssetUpload -- replacement (CMS-PO-010(R2) replace-in-place)', () => {
   it('a new replacement is linked via replacesContentItemId, and the published V1 remains unchanged while it is pending', async () => {
     const v1 = liveAsset();

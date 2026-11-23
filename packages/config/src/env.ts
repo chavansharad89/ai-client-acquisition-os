@@ -218,6 +218,29 @@ const envSchema = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((value) => value === 'true'),
+
+  // AI Tutoring idempotency-key digest (Stage 3, CMS-PO-018-STAGE3-AUTH-001,
+  // Gate A Decision B: `CMS_PO_018_STAGE3_GATE_A_STORAGE_DECISION.md`).
+  // The raw client-supplied idempotency key is never persisted — only
+  // HMAC-SHA256(secret, rawKey) is — so this secret's confidentiality is
+  // what stands between "a recognized replay" and "a forgeable one."
+  // OPTIONAL at the env-validation level, like R2_*/RAZORPAY_SUBSCRIPTION_PLAN_ID
+  // above: a deployment that has not yet wired the Postgres-backed
+  // tutoring accounting path still boots. @acos/core-tutoring's
+  // `loadHmacKeyVersions()` is what actually fails closed — loudly, by
+  // throwing, never by silently generating or defaulting a secret — the
+  // moment this value is genuinely needed and absent.
+  TUTORING_IDEMPOTENCY_HMAC_SECRET: z.string().trim().min(1).optional(),
+  // The version number TUTORING_IDEMPOTENCY_HMAC_SECRET is currently
+  // assigned. Every newly-computed digest is tagged with this version;
+  // it is never inferred or guessed.
+  TUTORING_IDEMPOTENCY_HMAC_KEY_VERSION: z.coerce.number().int().positive().default(1),
+  // At most ONE historical secret, for a bounded rotation-overlap
+  // window (Gate A Decision B) — not an unbounded key history. Both of
+  // these, or neither, must be set; `loadHmacKeyVersions()` enforces
+  // that pairing and rejects a previous version equal to the current one.
+  TUTORING_IDEMPOTENCY_HMAC_SECRET_PREVIOUS: z.string().trim().min(1).optional(),
+  TUTORING_IDEMPOTENCY_HMAC_KEY_VERSION_PREVIOUS: z.coerce.number().int().positive().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -245,6 +268,8 @@ export const SECRET_KEYS = [
   'RESEND_API_KEY',
   'R2_ACCESS_KEY_ID',
   'R2_SECRET_ACCESS_KEY',
+  'TUTORING_IDEMPOTENCY_HMAC_SECRET',
+  'TUTORING_IDEMPOTENCY_HMAC_SECRET_PREVIOUS',
 ] as const satisfies readonly EnvKey[];
 
 export type SecretKey = (typeof SECRET_KEYS)[number];

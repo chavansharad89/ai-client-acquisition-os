@@ -71,6 +71,8 @@ describe('all required secrets present', () => {
       'RAZORPAY_KEY_SECRET',
       'RAZORPAY_WEBHOOK_SECRET',
       'RESEND_API_KEY',
+      'TUTORING_IDEMPOTENCY_HMAC_SECRET',
+      'TUTORING_IDEMPOTENCY_HMAC_SECRET_PREVIOUS',
     ]);
     // The publishable key must NOT be in there — marking it secret would
     // imply a confidentiality it does not have.
@@ -149,6 +151,8 @@ describe('no secret value is ever emitted', () => {
     'gmail-app-pw-not-real',
     'resend-key-not-real',
     'r2-secret-not-real',
+    'tutoring-hmac-not-real',
+    'tutoring-hmac-previous-not-real',
   ];
   // OPENAI_API_KEY/GEMINI_API_KEY/GMAIL_DEV_APP_PASSWORD/RESEND_API_KEY/
   // R2_SECRET_ACCESS_KEY are all OPTIONAL (unlike every other secret in
@@ -166,6 +170,9 @@ describe('no secret value is ever emitted', () => {
     R2_ACCESS_KEY_ID: 'r2-access-key-not-real',
     R2_SECRET_ACCESS_KEY: 'r2-secret-not-real',
     R2_BUCKET_NAME: 'cms-assets-not-real',
+    TUTORING_IDEMPOTENCY_HMAC_SECRET: 'tutoring-hmac-not-real',
+    TUTORING_IDEMPOTENCY_HMAC_SECRET_PREVIOUS: 'tutoring-hmac-previous-not-real',
+    TUTORING_IDEMPOTENCY_HMAC_KEY_VERSION_PREVIOUS: '1',
   };
 
   it('keeps values out of the error when a variable is missing', () => {

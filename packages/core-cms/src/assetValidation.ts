@@ -10,8 +10,21 @@ import { CmsValidationError } from './errors';
 // inspection, deliberately not implemented here).
 // -----------------------------------------------------------------------
 
-/** 500 MB per asset (CMS-PO-010(R2) Secondary Decision 4), same limit for every approved type. */
+/** 500 MB per asset (CMS-PO-010(R2) Secondary Decision 4), the default limit for every approved type that has no smaller, type-specific limit below. */
 export const MAX_ASSET_BYTES = 500 * 1024 * 1024;
+
+/**
+ * CMS-PO-018-STAGE3-TEXT-ASSET-001 (Option D, approved 2026-11-22): a
+ * text-based lesson is not a scanned document or a video -- a
+ * 500MB "lesson" is never legitimate and is far more likely a corrupt
+ * upload or an abuse attempt than a real text file. 5 MB is a
+ * deliberately generous ceiling: a technical lesson with extensive code
+ * samples runs to a few hundred KB at most in practice, so this leaves
+ * roughly a 10-20x safety margin while still bounding the resource cost
+ * (storage, and whatever future process reads the full object -- the
+ * tutoring ingestion layer, not yet built) of any single text asset.
+ */
+export const MAX_TEXT_ASSET_BYTES = 5 * 1024 * 1024;
 
 /**
  * Extension -> approved MIME type(s) (CMS-PO-010(R2)-D). A contentType
@@ -19,6 +32,19 @@ export const MAX_ASSET_BYTES = 500 * 1024 * 1024;
  * extension alone is approved -- extension is never trusted alone.
  * `zip` accepts both the standard and the common non-standard MIME type
  * browsers/OSes actually send for it.
+ *
+ * `txt`/`md` (CMS-PO-018-STAGE3-TEXT-ASSET-001, Option D, approved
+ * 2026-11-22): `text/plain` is the one MIME type every browser/OS
+ * agrees on for `.txt`. `.md` has no single universally-agreed MIME
+ * type -- `text/markdown` (RFC 7763) is the modern standard and
+ * `text/x-markdown` is the common legacy value some tools still send;
+ * both are accepted, but `text/plain` is deliberately NOT accepted for
+ * `.md` (and vice versa) even though some OS file-type registries will
+ * report a `.md` file as `text/plain` -- accepting that would blur the
+ * extension/MIME binding this allowlist exists to enforce. A caller
+ * whose OS mis-reports a `.md` upload's MIME type as `text/plain` will
+ * see a `mime-mismatch` rejection; this is a known, disclosed trade-off
+ * of keeping the binding strict, not an oversight.
  */
 const ASSET_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
   pdf: ['application/pdf'],
@@ -31,7 +57,19 @@ const ASSET_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
   png: ['image/png'],
   webp: ['image/webp'],
   mp4: ['video/mp4'],
+  txt: ['text/plain'],
+  md: ['text/markdown', 'text/x-markdown'],
 };
+
+/** Extensions with a smaller-than-default size ceiling (see {@link MAX_TEXT_ASSET_BYTES}'s doc comment for why text assets get their own, lower limit). Anything not listed here uses {@link MAX_ASSET_BYTES}. */
+const MAX_BYTES_BY_EXTENSION: Readonly<Record<string, number>> = {
+  txt: MAX_TEXT_ASSET_BYTES,
+  md: MAX_TEXT_ASSET_BYTES,
+};
+
+function maxBytesForExtension(extension: string): number {
+  return MAX_BYTES_BY_EXTENSION[extension] ?? MAX_ASSET_BYTES;
+}
 
 export function normalizeAssetExtension(extension: string): string {
   return extension.trim().toLowerCase().replace(/^\./, '');
@@ -70,16 +108,56 @@ export function validateAssetCandidate(candidate: AssetCandidate): void {
     );
   }
   if (!Number.isInteger(candidate.bytes) || candidate.bytes <= 0) {
+    // A zero-byte candidate is rejected here, unconditionally, for every
+    // extension including txt/md -- an empty file is never a valid
+    // lesson upload, and this check already applied to every existing
+    // type before text assets existed; nothing new is needed for text.
     throw new CmsValidationError('bytes', 'invalid-size', 'assets: bytes must be a positive integer');
   }
-  if (candidate.bytes > MAX_ASSET_BYTES) {
+  const maxBytes = maxBytesForExtension(extension);
+  if (candidate.bytes > maxBytes) {
     throw new CmsValidationError(
       'bytes',
       'invalid-size',
-      `assets: bytes (${candidate.bytes}) exceeds the ${MAX_ASSET_BYTES}-byte (500MB) maximum`,
+      `assets: bytes (${candidate.bytes}) exceeds the ${maxBytes}-byte maximum for '${extension}'`,
     );
   }
 }
+
+// CMS-PO-018-STAGE3-TEXT-ASSET-001 -- content-integrity notes (Task
+// 6A.1 §3.D), applying to txt/md exactly as they apply to every other
+// asset type, since nothing below is new behavior for text specifically:
+//
+// - Byte-for-byte preservation: this module, and everything upstream of
+//   R2 storage, never reads or touches an asset's actual content --
+//   only its declared/observed extension, contentType, and byte count.
+//   The uploaded bytes are never normalized, transformed, or re-encoded
+//   at this layer (or any layer that exists today). Line endings,
+//   Markdown syntax, and any other content detail are preserved exactly
+//   as uploaded, structurally, because nothing in this pipeline is
+//   capable of altering them.
+// - Encoding/UTF-8 validity is explicitly NOT checked here, and cannot
+//   be: `validateAssetCandidate` only ever sees extension/contentType/
+//   byte-count (declared at authorization time, or `headObject()`'s
+//   metadata at completion time) -- never the object's actual content.
+//   Verifying an uploaded .txt/.md file is valid UTF-8 would require
+//   reading its bytes server-side, a capability that does not exist in
+//   this codebase today (Task 6A's own investigation finding) and is
+//   explicitly out of this change's scope (Task 6A.1 §4, handled
+//   separately). This is a disclosed limitation, not a silent gap: an
+//   uploaded text file with invalid byte sequences is accepted by this
+//   validation layer exactly as a PDF with unexpected internal
+//   structure already is -- whatever layer eventually reads the
+//   content (the future tutoring ingestion/normalization step, or a
+//   future server-side-read capability) is responsible for rejecting
+//   invalid encoding at that point, not this one.
+// - Unsafe filenames / path traversal: structurally impossible at this
+//   layer already, for every asset type, including txt/md -- neither
+//   `validateAssetCandidate` nor `buildAssetStorageKey` takes a
+//   client-supplied filename as input at all (see `buildAssetStorageKey`
+//   below: only `owningProductId`, a server-generated `segmentId`, and
+//   the already-validated `extension`). There is no filename parameter
+//   anywhere in this file for an attacker-controlled value to reach.
 
 /** The asset's `assetKind` is its normalized extension -- simple, deterministic, and no enum was ever decided for this TEXT column (types.ts's own comment gives 'FILE'/'VIDEO' only as examples). */
 export function assetKindForExtension(extension: string): string {

@@ -60,10 +60,27 @@ export type { FakeAssetStorage } from './testing/fakeAssetStorage';
 export {
   createR2AssetStorage,
   R2ConfigError,
+  RawObjectReadError,
+  RawObjectTooLargeError,
   UPLOAD_AUTHORIZATION_TTL_SECONDS,
   DOWNLOAD_AUTHORIZATION_TTL_SECONDS,
 } from './r2AssetStorage';
 export type { R2AssetStorageConfig } from './r2AssetStorage';
+
+// CMS-PO-018-STAGE3-RAW-READ-001 (independent review finding
+// RAW-READ-REV-1): `createR2RawObjectReader`/`RawObjectReader` are
+// deliberately NOT exported from this public index. The approved
+// decision requires raw-object reading to be mediated exclusively
+// through `@acos/core-tutoring`'s `readTextDocument()` -- exporting the
+// R2 capability itself here would let any package that already depends
+// on `@acos/core-cms` (including `apps/worker/cmsCleanup`) construct and
+// call it directly with an arbitrary key, bypassing that gating
+// entirely. Nothing in this repository currently imports these two
+// names via the public package path (only `index.ts` itself and
+// `r2AssetStorage.test.ts` reference them, both via the internal
+// `./r2AssetStorage` relative path) -- removing them from this index
+// closes the gap structurally rather than relying on nobody writing
+// that import.
 
 export {
   createR2DirectUploadTarget,
@@ -82,6 +99,7 @@ export { fakeR2DirectUploadTarget } from './testing/fakeR2DirectUploadTarget';
 
 export {
   MAX_ASSET_BYTES,
+  MAX_TEXT_ASSET_BYTES,
   validateAssetCandidate,
   buildAssetStorageKey,
   parseAssetStorageKey,

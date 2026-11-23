@@ -3,8 +3,11 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   createR2AssetStorage,
+  createR2RawObjectReader,
   DOWNLOAD_AUTHORIZATION_TTL_SECONDS,
   R2ConfigError,
+  RawObjectReadError,
+  RawObjectTooLargeError,
   UPLOAD_AUTHORIZATION_TTL_SECONDS,
 } from './r2AssetStorage';
 
@@ -165,5 +168,108 @@ describe('createR2AssetStorage — deleteObject', () => {
     const command = send.mock.calls[0]?.[0] as DeleteObjectCommand;
     expect(command).toBeInstanceOf(DeleteObjectCommand);
     expect(command.input).toEqual({ Bucket: 'cms-assets', Key: 'cms/p/assets/old.pdf' });
+  });
+});
+
+// CMS-PO-018-STAGE3-RAW-READ-001 -- createR2RawObjectReader, the
+// SEPARATE, narrower capability never attached to AssetStorage itself
+// (see this function's own doc comment in r2AssetStorage.ts). Same
+// injected-client convention as every other describe block above.
+
+function asyncIterableBody(chunks: readonly Uint8Array[]): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator]() {
+      let i = 0;
+      return {
+        async next() {
+          if (i < chunks.length) return { value: chunks[i++]!, done: false };
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+}
+
+function fakeRawReader(overrides: { send?: ReturnType<typeof vi.fn> } = {}) {
+  const send = overrides.send ?? vi.fn();
+  const reader = createR2RawObjectReader({ bucketName: 'cms-assets', client: { send } as never });
+  return { reader, send };
+}
+
+describe('createR2RawObjectReader', () => {
+  it('returns the full object bytes, concatenated across chunks, for a normal-size object', async () => {
+    const send = vi.fn(async (_input: unknown) => ({
+      ContentLength: 5,
+      Body: asyncIterableBody([Buffer.from('he'), Buffer.from('llo')]),
+    }));
+    const { reader } = fakeRawReader({ send });
+
+    const result = await reader.readObjectBytes('cms/p/assets/s.md', 1024);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    const command = send.mock.calls[0]?.[0] as GetObjectCommand;
+    expect(command).toBeInstanceOf(GetObjectCommand);
+    expect(command.input).toEqual({ Bucket: 'cms-assets', Key: 'cms/p/assets/s.md' });
+    expect(result?.toString('utf-8')).toBe('hello');
+  });
+
+  it('returns null for a 404 (no object at that key) — same not-found convention as headObject', async () => {
+    const notFound = Object.assign(new Error('not found'), { name: 'NoSuchKey' });
+    const send = vi.fn(async () => {
+      throw notFound;
+    });
+    const { reader } = fakeRawReader({ send });
+
+    await expect(reader.readObjectBytes('cms/p/assets/missing.txt', 1024)).resolves.toBeNull();
+  });
+
+  it('rejects BEFORE streaming any byte when the declared ContentLength already exceeds maxBytes', async () => {
+    const bodySpy = vi.fn();
+    const send = vi.fn(async (_input: unknown) => ({
+      ContentLength: 2000,
+      Body: { [Symbol.asyncIterator]: bodySpy },
+    }));
+    const { reader } = fakeRawReader({ send });
+
+    await expect(reader.readObjectBytes('cms/p/assets/huge.txt', 1024)).rejects.toBeInstanceOf(RawObjectTooLargeError);
+    expect(bodySpy).not.toHaveBeenCalled();
+  });
+
+  it('aborts mid-stream (never returns the full buffer) when the ACTUAL streamed size exceeds maxBytes, even if ContentLength is absent or wrong', async () => {
+    const send = vi.fn(async (_input: unknown) => ({
+      // No ContentLength at all -- the only way the oversized condition
+      // can be caught is by the streaming check itself.
+      Body: asyncIterableBody([Buffer.alloc(600), Buffer.alloc(600)]), // 1200 bytes total
+    }));
+    const { reader } = fakeRawReader({ send });
+
+    await expect(reader.readObjectBytes('cms/p/assets/huge2.txt', 1024)).rejects.toBeInstanceOf(RawObjectTooLargeError);
+  });
+
+  it('wraps an unexpected storage-layer failure (not "not found", not "too large") in RawObjectReadError, never leaking the raw provider error message', async () => {
+    const providerError = Object.assign(new Error('AccessDenied: role arn:aws:iam::... is not authorized'), {
+      name: 'AccessDenied',
+    });
+    const send = vi.fn(async () => {
+      throw providerError;
+    });
+    const { reader } = fakeRawReader({ send });
+
+    try {
+      await reader.readObjectBytes('cms/p/assets/s.txt', 1024);
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(RawObjectReadError);
+      expect((error as Error).message).not.toContain('arn:aws:iam');
+      expect((error as RawObjectReadError).cause).toBe(providerError);
+    }
+  });
+
+  it('returns an empty buffer (not null, not an error) for a zero-length object with no Body stream', async () => {
+    const send = vi.fn(async (_input: unknown) => ({ ContentLength: 0, Body: undefined }));
+    const { reader } = fakeRawReader({ send });
+
+    const result = await reader.readObjectBytes('cms/p/assets/empty.txt', 1024);
+    expect(result).toEqual(Buffer.alloc(0));
   });
 });

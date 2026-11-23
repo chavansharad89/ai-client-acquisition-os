@@ -79,6 +79,28 @@ function requireConfigValue(config: R2AssetStorageConfig, key: RequiredConfigKey
   return value.trim();
 }
 
+/** Shared by {@link createR2AssetStorage} and {@link createR2RawObjectReader} so both build an identical client/bucket from the same config, without duplicating validation. */
+function buildClientAndBucket(config: R2AssetStorageConfig): { client: S3Client; bucketName: string } {
+  if (!config.bucketName || !config.bucketName.trim()) {
+    throw new R2ConfigError(
+      'createR2AssetStorage needs R2_BUCKET_NAME (pass loadEnv().R2_BUCKET_NAME). ' +
+        'The bucket is supplied per-request to R2, so an injected client does not make this optional.',
+    );
+  }
+  const bucketName = config.bucketName.trim();
+  const client =
+    config.client ??
+    new S3Client({
+      region: 'auto',
+      endpoint: `https://${requireConfigValue(config, 'accountId')}.r2.cloudflarestorage.com`,
+      credentials: {
+        accessKeyId: requireConfigValue(config, 'accessKeyId'),
+        secretAccessKey: requireConfigValue(config, 'secretAccessKey'),
+      },
+    });
+  return { client, bucketName };
+}
+
 /** AWS SDK v3's shape for a HeadObjectCommand 404 -- distinguishes "no object at this key" (returns null, a normal outcome) from any other failure (rethrown). */
 function isObjectNotFound(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
@@ -97,24 +119,7 @@ function isObjectNotFound(error: unknown): boolean {
  * process.env itself, matching createAnthropicResearchModel's convention.
  */
 export function createR2AssetStorage(config: R2AssetStorageConfig): AssetStorage {
-  if (!config.bucketName || !config.bucketName.trim()) {
-    throw new R2ConfigError(
-      'createR2AssetStorage needs R2_BUCKET_NAME (pass loadEnv().R2_BUCKET_NAME). ' +
-        'The bucket is supplied per-request to R2, so an injected client does not make this optional.',
-    );
-  }
-  const bucketName = config.bucketName.trim();
-
-  const client =
-    config.client ??
-    new S3Client({
-      region: 'auto',
-      endpoint: `https://${requireConfigValue(config, 'accountId')}.r2.cloudflarestorage.com`,
-      credentials: {
-        accessKeyId: requireConfigValue(config, 'accessKeyId'),
-        secretAccessKey: requireConfigValue(config, 'secretAccessKey'),
-      },
-    });
+  const { client, bucketName } = buildClientAndBucket(config);
   const signUrl = config.signUrl ?? defaultGetSignedUrl;
 
   return {
@@ -159,6 +164,120 @@ export function createR2AssetStorage(config: R2AssetStorageConfig): AssetStorage
 
     async deleteObject(key): Promise<void> {
       await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+    },
+  };
+}
+
+// CMS-PO-018-STAGE3-RAW-READ-001 -- a deliberately SEPARATE, narrower
+// capability from AssetStorage above, never merged into that interface.
+// -----------------------------------------------------------------------
+// AssetStorage's existing four methods are safe for every current
+// consumer (including apps/worker/cmsCleanup) to hold, because none of
+// them hands over object CONTENT: headObject is metadata-only,
+// createDownloadAuthorization hands control to the end-user's own
+// browser/CDN via a signed URL, and deleteObject removes rather than
+// reveals. A method that returns raw bytes to arbitrary in-process code
+// is a materially different trust boundary -- the approved decision
+// (CMS_PO_018_STAGE3_RAW_OBJECT_READ_BOUNDARY_DECISION.md) is that this
+// capability is never added to AssetStorage itself, and its only
+// approved caller is @acos/core-tutoring's gating wrapper
+// (rawDocumentReader.ts), which is the sole place that ever imports
+// RawObjectReader -- apps/worker/cmsCleanup has no reason to construct
+// or hold one, and nothing here exposes it through any public/
+// unauthenticated route.
+// -----------------------------------------------------------------------
+
+/** Thrown when an object's actual size -- discovered incrementally while streaming, not merely declared -- exceeds the caller's `maxBytes`. Read is aborted as soon as the cap is crossed; the object is never fully buffered first and checked after. */
+export class RawObjectTooLargeError extends Error {
+  readonly key: string;
+  readonly maxBytes: number;
+  constructor(key: string, maxBytes: number) {
+    super(`object at '${key}' exceeds the ${maxBytes}-byte read cap`);
+    this.name = 'RawObjectTooLargeError';
+    this.key = key;
+    this.maxBytes = maxBytes;
+  }
+}
+
+/** Thrown for an unexpected storage-layer failure (network, permissions, provider outage) -- never for "object not found" (that's `null`, a normal outcome, matching `headObject`'s own convention) and never for an oversized object (that's {@link RawObjectTooLargeError}). The underlying provider error is deliberately not attached or stringified into this error's own message, consistent with {@link R2ConfigError}'s "never show values" convention -- only the key (not a secret) and a generic cause are surfaced. */
+export class RawObjectReadError extends Error {
+  readonly key: string;
+  constructor(key: string, cause: unknown) {
+    super(`failed to read object at '${key}'`);
+    this.name = 'RawObjectReadError';
+    this.key = key;
+    this.cause = cause;
+  }
+}
+
+export interface RawObjectReader {
+  /**
+   * Reads an object's full bytes, or `null` if no object exists at
+   * `key` -- the same not-found convention as {@link AssetStorage.headObject}.
+   * Enforces `maxBytes` twice: a fast-path rejection against the
+   * provider's declared `Content-Length` before any byte is streamed,
+   * and a second, authoritative check against the ACTUAL streamed byte
+   * count (aborting mid-stream the instant it's exceeded) -- the
+   * declared header is never trusted alone, the same "provider metadata
+   * is a hint, the real check is live" posture {@link AssetStorage}'s own
+   * upload-authorization/completion split already establishes.
+   */
+  readObjectBytes(key: string, maxBytes: number): Promise<Buffer | null>;
+}
+
+/**
+ * Builds the R2-backed {@link RawObjectReader} (CMS-PO-018-STAGE3-RAW-READ-001).
+ * Shares {@link createR2AssetStorage}'s own client/bucket construction
+ * and config validation via {@link buildClientAndBucket} -- same
+ * credentials, same bucket, same "never read process.env, never show
+ * values" posture -- but returns a distinct, narrower interface that is
+ * never attached to the `AssetStorage` object itself.
+ */
+export function createR2RawObjectReader(config: R2AssetStorageConfig): RawObjectReader {
+  const { client, bucketName } = buildClientAndBucket(config);
+
+  return {
+    async readObjectBytes(key, maxBytes): Promise<Buffer | null> {
+      let result;
+      try {
+        result = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
+      } catch (error) {
+        if (isObjectNotFound(error)) return null;
+        throw new RawObjectReadError(key, error);
+      }
+
+      // Fast-path: reject on the provider's declared size before
+      // streaming a single byte, when it reports one.
+      if (typeof result.ContentLength === 'number' && result.ContentLength > maxBytes) {
+        throw new RawObjectTooLargeError(key, maxBytes);
+      }
+
+      const body = result.Body;
+      if (!body) return Buffer.alloc(0);
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        // AWS SDK v3's Body is an async-iterable byte stream in the
+        // Node.js runtime (not the browser ReadableStream variant) --
+        // this package already targets Node (see r2AssetStorage's own
+        // S3Client usage elsewhere), so this is safe to assume here.
+        for await (const chunk of body as AsyncIterable<Uint8Array>) {
+          total += chunk.length;
+          if (total > maxBytes) {
+            // Authoritative check: the ACTUAL streamed total, not the
+            // (possibly absent or wrong) declared Content-Length.
+            // Abort immediately -- never finish reading an oversized
+            // object just to throw afterward.
+            throw new RawObjectTooLargeError(key, maxBytes);
+          }
+          chunks.push(Buffer.from(chunk));
+        }
+      } catch (error) {
+        if (error instanceof RawObjectTooLargeError) throw error;
+        throw new RawObjectReadError(key, error);
+      }
+      return Buffer.concat(chunks);
     },
   };
 }
