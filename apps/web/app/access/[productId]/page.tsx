@@ -86,6 +86,21 @@ const PRO_PRODUCT_ID: ProductId = 'ai_freelancing_499';
 // comment) and passes the real completed-id set down. Nothing is
 // written here; writes happen from TopicDetailView (view) and its
 // "Mark complete" action (complete).
+//
+// 2026-11-18 (topic-page redesign follow-up): the same real progress set
+// is now also read for the `selectedTopic` branch below (TopicDetailView's
+// own "Course Progress" panel), scoped to `tree`'s own lessons -- exactly
+// the same lessons its "Course Content" sidebar already lists, so the two
+// numbers can never disagree. Still the one existing `listForUser` read,
+// never a second progress mechanism.
+async function loadCompletedLessonIds(tree: ContentTreeNode[], userId: string): Promise<ReadonlySet<string>> {
+  const lessonIds = flattenTopics(tree).map((lesson) => lesson.id);
+  if (lessonIds.length === 0) return new Set();
+  const { contentItemProgress } = commerceRepositories();
+  const progress = await contentItemProgress.listForUser(userId, lessonIds);
+  return new Set(progress.filter((row) => row.status === 'COMPLETED').map((row) => row.contentItemId));
+}
+
 async function renderRoadmapOrTopic(
   tree: ContentTreeNode[],
   productId: string,
@@ -96,15 +111,19 @@ async function renderRoadmapOrTopic(
 ) {
   const selectedTopic = resolveTopicParam(tree, topicParam);
   if (selectedTopic) {
-    return <TopicDetailView tree={tree} productId={productId} displayName={displayName} topic={selectedTopic} />;
+    const completedLessonIds = userId ? await loadCompletedLessonIds(tree, userId) : undefined;
+    return (
+      <TopicDetailView
+        tree={tree}
+        productId={productId}
+        displayName={displayName}
+        topic={selectedTopic}
+        completedLessonIds={completedLessonIds}
+      />
+    );
   }
   if (selectedPath && userId) {
-    const lessonIds = flattenTopics(selectedPath.children).map((lesson) => lesson.id);
-    const { contentItemProgress } = commerceRepositories();
-    const progress = await contentItemProgress.listForUser(userId, lessonIds);
-    const completedLessonIds = new Set(
-      progress.filter((row) => row.status === 'COMPLETED').map((row) => row.contentItemId),
-    );
+    const completedLessonIds = await loadCompletedLessonIds(selectedPath.children, userId);
     return (
       <CourseDetailView
         path={selectedPath}
@@ -254,7 +273,7 @@ export default async function ProductAccessPage({
         );
       }
 
-      return renderRoadmapOrTopic(cmsTree, product.id, displayName, topicParam);
+      return renderRoadmapOrTopic(cmsTree, product.id, displayName, topicParam, null, userId);
     }
 
     const secret = loadEnv().DOWNLOAD_GRANT_SECRET;

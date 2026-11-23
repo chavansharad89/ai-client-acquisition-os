@@ -19,6 +19,18 @@ describe('MarkLessonComplete', () => {
     expect(html).not.toContain('Marked complete');
   });
 
+  // Follow-up fix (2026-11-18): a learner who already completed this
+  // lesson in a previous visit must see that immediately, not a button
+  // asking them to complete it again.
+  it('renders the already-completed state immediately when initiallyCompleted is true, no click required', () => {
+    const html = renderToStaticMarkup(
+      createElement(MarkLessonComplete, { productId: 'ai_income_99', contentItemId: 'asset-1', initiallyCompleted: true }),
+    );
+
+    expect(html).toContain('Marked complete');
+    expect(html).not.toContain('Mark as complete');
+  });
+
   // Independent security review (2026-11-18, L-1): clicking "Mark as
   // complete" with an expired session must never be read as success — a
   // redirect-to-login response (what the route returns for an

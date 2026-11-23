@@ -45,7 +45,11 @@ export async function askAboutTopic(
   const scope = await resolveTopicDocumentScope(deps.content, userId, productId, topicId);
 
   // 3. Retrieval — candidate-narrowing only, never a sufficiency decision.
-  const candidates = deps.retriever.retrieve(scope, question, deps.corpus);
+  // Task 6E Phase 6E-1: `DocumentRetriever.retrieve()`'s return type is
+  // now `Promise<...> | ...` (retrieval.ts's own header explains why) --
+  // `await` resolves a synchronous implementation's value immediately
+  // and a real async one (`PostgresDocumentRetriever`) normally.
+  const candidates = await deps.retriever.retrieve(scope, question, deps.corpus);
 
   // 4. Generation boundary — defense-in-depth re-check, independent of
   //    whether the retriever already scoped correctly.

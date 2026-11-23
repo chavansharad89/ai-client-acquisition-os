@@ -121,3 +121,22 @@ export {
   type RetrieveRelevantChunksDeps,
   type RetrieveRelevantChunksOptions,
 } from './retrieveRelevantChunks';
+
+export {
+  PostgresDocumentRetriever,
+  InvalidRetrievedChunkError,
+  type RetrieveRelevantChunksFn,
+} from './postgresDocumentRetriever';
+
+export {
+  RETENTION_DAYS,
+  DEFAULT_BATCH_SIZE as RETENTION_DEFAULT_BATCH_SIZE,
+  DEFAULT_MAX_BATCHES as RETENTION_DEFAULT_MAX_BATCHES,
+  retentionCutoff,
+  redactExpiredAnswers,
+  type AnswerRedactionStore,
+  type AnswerRetentionRunOptions,
+  type AnswerRetentionRunResult,
+} from './answerRetention';
+
+export { createAnswerRedactionStore } from './answerRetentionPgStore';

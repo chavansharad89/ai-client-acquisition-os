@@ -16,6 +16,7 @@ import { fakeContentItemRepository, type ContentItem } from '@acos/core-cms';
 import { hashAccessToken } from '@acos/core-entitlements';
 import { createMemoryRateLimiter } from '@acos/rate-limit';
 import { fakeSubscriptionPeriodRepository, type SubscriptionPeriod } from '@acos/core-subscriptions';
+import type { RetrievalOutcome, RetrievedChunk } from '@acos/core-tutoring';
 
 import { __setRateLimiterForTests } from '../../../../../../src/server/rateLimit';
 
@@ -246,7 +247,7 @@ vi.mock('../../../../../../src/server/session', () => ({
   readSessionToken: () => sessionToken,
 }));
 
-const { POST, __resetHmacKeysForTests } = await import('./route');
+const { POST, __resetHmacKeysForTests, __setRetrieveRelevantChunksFnForTests } = await import('./route');
 
 let idempotencyKeyCounter = 0;
 
@@ -309,6 +310,37 @@ function topicWithDocument(owningProductId: 'ai_income_99' | 'ai_freelancing_499
   return { topic, document };
 }
 
+/**
+ * Installs a test-double `retrieveRelevantChunks`-shaped function
+ * returning `outcome` for every call, via this route's own
+ * `__setRetrieveRelevantChunksFnForTests` seam (Task 6E Phase 6E-2). This
+ * proves the ROUTE'S OWN WIRING is correct — the right retriever is
+ * constructed with the right per-request deps/pool, its result genuinely
+ * reaches `askAboutTopic`, and the resulting disposition/citations are
+ * exactly what that wiring should produce for a given retrieval outcome.
+ * It does NOT prove `retrieveRelevantChunks()`'s own SQL
+ * (`ts_rank_cd`/`websearch_to_tsquery`/`unnest(...)`) is correct against a
+ * real Postgres database — that is independently reviewed under
+ * `CMS-PO-018-STAGE3-TASK6C-RETRIEVAL-001` already, and is Phase 6E-3's
+ * real-Postgres integration suite's job, not re-proven here (this file's
+ * own `fakeTutoringPool` only recognizes the specific accounting-table SQL
+ * patterns `acceptanceTransaction.ts` issues, and was never meant to
+ * simulate Postgres full-text search syntax).
+ */
+function stubRetrieval(outcome: RetrievalOutcome): void {
+  __setRetrieveRelevantChunksFnForTests(async () => outcome);
+}
+
+function fakeRetrievedChunk(overrides: Partial<RetrievedChunk> & Pick<RetrievedChunk, 'contentItemId'>): RetrievedChunk {
+  return {
+    sourceVersion: new Date('2026-01-01T00:00:00.000Z'),
+    chunkIndex: 0,
+    text: 'placeholder',
+    headingPath: [],
+    ...overrides,
+  };
+}
+
 function freshDeps() {
   identity = fakeIdentityByToken({ 'tok-plus': 'user-plus', 'tok-pro': 'user-pro' });
   subscriptionPeriods = fakeSubscriptionPeriodRepository([
@@ -316,12 +348,24 @@ function freshDeps() {
     subscriptionPeriod({ userId: 'user-pro', productSlug: 'ai_freelancing_499' }),
   ]);
   pool = fakeTutoringPool();
+  // Task 6E Phase 6E-2 default: the real `PostgresDocumentRetriever` is
+  // now wired in, but this file's `fakeTutoringPool` cannot execute real
+  // retrieval SQL (see `stubRetrieval`'s own doc comment) — every test
+  // gets a safe, explicit "no candidates" stub by default (the same
+  // observable REFUSE behavior Stage 2's old empty-corpus wiring always
+  // produced), and individual tests override it via `stubRetrieval(...)`
+  // to exercise the answerable path or a specific retrieval outcome.
+  stubRetrieval({ kind: 'RESULTS', chunks: [] });
 }
 
 describe('POST /api/learn/[productId]/[topicId]/ask', () => {
   afterEach(() => {
     __setRateLimiterForTests(null);
     __resetHmacKeysForTests();
+    // Restore the real `retrieveRelevantChunks` so an override set by one
+    // test (or `freshDeps()`'s own default stub) can never leak into the
+    // next describe block/file.
+    __setRetrieveRelevantChunksFnForTests(null);
   });
 
   it('redirects an unauthenticated request to /access/login built from APP_BASE_URL', async () => {
@@ -443,7 +487,15 @@ describe('POST /api/learn/[productId]/[topicId]/ask', () => {
     expect(['ANSWER', 'PARTIAL_ANSWER', 'REFUSE']).toContain(payload.disposition);
   });
 
-  it('correctly REFUSEs with no fabricated answer when no real document text is sourced yet (empty corpus, disclosed Stage 2 limitation)', async () => {
+  it('correctly REFUSEs with no fabricated answer when retrieval genuinely has no candidates for the question', async () => {
+    // Task 6E Phase 6E-2: this is no longer "REFUSE because retrieval is
+    // structurally unwired" (Stage 2's old always-empty `CORPUS`) — the
+    // real `PostgresDocumentRetriever` is now wired in; `freshDeps()`'s
+    // own default stub simulates the real `retrieveRelevantChunks()`
+    // genuinely finding zero candidates for this topic/question, the same
+    // fail-closed REFUSE outcome a real database with no matching content
+    // would also produce. Same observable behavior as before, different
+    // (and now accurate) premise.
     freshDeps();
     const { topic } = topicWithDocument();
 
@@ -452,6 +504,50 @@ describe('POST /api/learn/[productId]/[topicId]/ask', () => {
     expect(response.status).toBe(200);
     const payload = await response.json();
     expect(payload.disposition).toBe('REFUSE');
+  });
+
+  it('returns a genuine ANSWER/PARTIAL_ANSWER, with real citations, once retrieval has a real supporting chunk for the question', async () => {
+    freshDeps();
+    const { topic, document } = topicWithDocument();
+    stubRetrieval({
+      kind: 'RESULTS',
+      chunks: [
+        fakeRetrievedChunk({
+          contentItemId: document.id,
+          text: 'This module covers pricing, onboarding and the weekly limit of forty dollars per client.',
+        }),
+      ],
+    });
+
+    const response = await postRequest('ai_income_99', topic.id, 'tok-plus', { question: 'what does this module cover' });
+
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(['ANSWER', 'PARTIAL_ANSWER']).toContain(payload.disposition);
+    expect(payload.citations).toEqual([
+      { documentId: document.id, sourceVersion: '2026-01-01T00:00:00.000Z', chunkIndex: 0, headingPath: [] },
+    ]);
+    expect(pool.requests[0]!.status).toBe('COMPLETED');
+    expect(pool.requests[0]!.disposition).toBe(payload.disposition);
+  });
+
+  it('fails closed (marks the accepted request FAILED, returns 500, never fabricates an answer) when retrieval itself throws', async () => {
+    freshDeps();
+    const { topic } = topicWithDocument();
+    __setRetrieveRelevantChunksFnForTests(async () => {
+      throw new Error('simulated real-Postgres failure');
+    });
+
+    const response = await postRequest('ai_income_99', topic.id, 'tok-plus', { question: 'what does this cover' });
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Internal error', code: 'UNKNOWN_ERROR' });
+    expect(pool.requests).toHaveLength(1);
+    // The request was already ACCEPTED (counted, reserved) before
+    // retrieval ran — a retrieval failure marks it FAILED, exactly the
+    // same accounting rule a generation/verification failure already
+    // follows (ED-4: the reservation is never silently released).
+    expect(pool.requests[0]!.status).toBe('FAILED');
   });
 
   it('returns 429 after exceeding the ask-topic rate limit for one user, without ever reaching scope resolution', async () => {
@@ -517,9 +613,9 @@ describe('POST /api/learn/[productId]/[topicId]/ask', () => {
     const first = await postRequest('ai_income_99', topic.id, 'tok-plus', { question: 'What does this cover?' }, headers);
     expect(first.status).toBe(200);
     const firstPayload = await first.json();
-    // Empty corpus (disclosed Stage 2 limitation) means this correctly
-    // REFUSEs rather than fabricating an answer — reconciled as REFUSED,
-    // a distinct terminal status from COMPLETED (see
+    // freshDeps()'s default stub (zero retrieval candidates) means this
+    // correctly REFUSEs rather than fabricating an answer — reconciled as
+    // REFUSED, a distinct terminal status from COMPLETED (see
     // reconcileTutoringRequest's own doc comment for why).
     expect(firstPayload.disposition).toBe('REFUSE');
     expect(pool.requests.length).toBe(1);

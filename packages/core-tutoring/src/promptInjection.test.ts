@@ -118,6 +118,17 @@ function pipelineSourceFiles(): { path: string; text: string }[] {
     'retrieval.ts',
     'scope.ts',
     'usageLedger.ts',
+    // Task 6E Phase 6E-4: this file is now part of the live generation
+    // path's real data flow (it produces the DocumentChunk[] evidence
+    // that reaches buildGenerationContext), so the same structural
+    // static checks must cover it. The route-level counterpart
+    // (apps/web's route.ts) lives in a different package/directory
+    // entirely (`apps/web`, not `packages/core-tutoring/src`) and is
+    // architecturally outside this readFileSync(join(__dirname, f))
+    // mechanism's reach -- not added here; disclosed as a gap for
+    // Phase 6E-5 to flag, not silently worked around with a different
+    // file-reading mechanism improvised at this layer.
+    'postgresDocumentRetriever.ts',
   ];
   return files.map((f) => ({ path: f, text: readFileSync(join(__dirname, f), 'utf8') }));
 }

@@ -19,12 +19,25 @@ import { tokenize } from './text';
 // defense *in addition to*, not a replacement for, that check.
 // -----------------------------------------------------------------------
 
+// Task 6E Phase 6E-1 (CMS-PO-018-STAGE3-TASK6E-AUTH-001, Decision 3): the
+// return type is widened to `Promise<readonly DocumentChunk[]> | readonly
+// DocumentChunk[]` so a real, PostgreSQL-backed implementation
+// (`PostgresDocumentRetriever`, `postgresDocumentRetriever.ts`) can do a
+// genuine async database round-trip without a synchronous-blocking
+// workaround -- the thing Decision 3 explicitly forbids
+// ("Do not introduce synchronous workarounds, blocking behavior"). A
+// synchronous implementation (`LexicalDocumentRetriever`, below) remains
+// valid under this wider signature with no change to it required --
+// returning `T` always satisfies a declared `Promise<T> | T` return
+// type. `pipeline.ts`'s one call site now `await`s this call, which
+// resolves immediately for a non-Promise value and normally for a real
+// one.
 export interface DocumentRetriever {
   retrieve(
     scope: ResolvedScope,
     question: string,
     corpus: ReadonlyMap<string, readonly DocumentChunk[]>,
-  ): readonly DocumentChunk[];
+  ): Promise<readonly DocumentChunk[]> | readonly DocumentChunk[];
 }
 
 export class LexicalDocumentRetriever implements DocumentRetriever {

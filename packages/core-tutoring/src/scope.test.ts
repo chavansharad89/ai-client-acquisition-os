@@ -77,6 +77,43 @@ describe('resolveTopicDocumentScope', () => {
     );
   });
 
+  // Task 6E Phase 6E-4 (CMS-PO-018-STAGE3-TASK6E-AUTH-001) security-property
+  // verification: a multi-document topic where only ONE document is
+  // archived must drop just that document from the allow-list, not the
+  // whole scope (the sole-document case -- archiving empties the
+  // allow-list entirely and throws ScopeResolutionError -- is already
+  // covered by Task 6E Phase 6E-3's integration test 9b; this is the
+  // genuinely different partial-archive case that test never exercised).
+  it('a topic with two published documents, one of which is archived, resolves with exactly the still-published document in the allow-list -- not an empty allow-list, not both documents', async () => {
+    const deps = await buildDeps([subscriptionPeriod({ userId: 'user-plus', productSlug: 'ai_income_99' })]);
+    const topic = await createContainer(deps, { owningProductId: 'ai_income_99', parentId: null, title: 'Topic' });
+    await deps.contentItems.setStatus(topic.id, 'PUBLISHED');
+    const keptDoc = await createAsset(deps, {
+      owningProductId: 'ai_income_99',
+      parentId: topic.id,
+      title: 'Still published',
+      assetKind: 'FILE',
+      storageKey: 'key-kept',
+      bytes: '10',
+    });
+    await deps.contentItems.setStatus(keptDoc.id, 'PUBLISHED');
+    const archivedDoc = await createAsset(deps, {
+      owningProductId: 'ai_income_99',
+      parentId: topic.id,
+      title: 'Archived mid-topic',
+      assetKind: 'FILE',
+      storageKey: 'key-archived',
+      bytes: '10',
+    });
+    await deps.contentItems.setStatus(archivedDoc.id, 'PUBLISHED');
+    await deps.contentItems.setStatus(archivedDoc.id, 'ARCHIVED');
+
+    const scope = await resolveTopicDocumentScope(deps, 'user-plus', 'ai_income_99', topic.id);
+    expect(isResolvedScope(scope)).toBe(true);
+    expect(scope.allowedDocumentIds).toEqual(new Set([keptDoc.id]));
+    expect(scope.allowedDocumentIds.has(archivedDoc.id)).toBe(false);
+  });
+
   it('CMS-PO-015: rejects a published topic whose grandparent (not just its immediate parent) is DRAFT', async () => {
     const deps = await buildDeps([subscriptionPeriod({ userId: 'user-plus', productSlug: 'ai_income_99' })]);
     const root = await createContainer(deps, { owningProductId: 'ai_income_99', parentId: null, title: 'Root' });

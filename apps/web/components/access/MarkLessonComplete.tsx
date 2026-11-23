@@ -22,15 +22,31 @@ export function isGenuineCompletionResponse(response: Pick<Response, 'ok'>, body
 // only way a lesson's content_item_progress row becomes COMPLETED
 // (Learning Progress Task 4's POST .../progress/complete). Never fires
 // automatically: completion is the learner's own claim, unlike the
-// passive "view" recorded on TopicDetailView mount. Starts from 'idle'
-// regardless of whether this lesson was already completed in a previous
-// visit — clicking again is harmless (markComplete is idempotent), and
-// avoiding a server read of this one lesson's prior status here keeps
-// this page's existing data flow (CMS-PO-013) unchanged; the course
-// detail page's "Your Progress" is the source of truth for past state.
-export function MarkLessonComplete({ productId, contentItemId }: { productId: string; contentItemId: string }) {
+// passive "view" recorded on TopicDetailView mount.
+//
+// 2026-11-18 (follow-up fix): this used to always start from 'idle'
+// regardless of real prior status, deliberately avoiding a server read
+// this page's data flow (CMS-PO-013) didn't otherwise need. That premise
+// no longer holds -- TopicDetailView now already reads real
+// `content_item_progress` data for its "Course Progress" panel, so the
+// caller passes that same real status in as `initiallyCompleted` instead
+// of this component re-deriving or re-fetching it. Without this, a
+// learner who marks a lesson complete, navigates away, and comes back
+// saw "Mark as complete" again for an already-completed lesson --
+// confusing even though clicking again is harmless (markComplete is
+// idempotent). `initiallyCompleted` only seeds the initial render; a
+// click still always goes through the same real POST.
+export function MarkLessonComplete({
+  productId,
+  contentItemId,
+  initiallyCompleted = false,
+}: {
+  productId: string;
+  contentItemId: string;
+  initiallyCompleted?: boolean;
+}) {
   const router = useRouter();
-  const [status, setStatus] = useState<Status>('idle');
+  const [status, setStatus] = useState<Status>(initiallyCompleted ? 'done' : 'idle');
 
   if (status === 'done') {
     return (

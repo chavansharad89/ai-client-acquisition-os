@@ -12,16 +12,17 @@ import {
   DeterministicFakeSufficiencyClassifier,
   IdempotencyKeyConfigError,
   InMemoryUsageLedger,
-  LexicalDocumentRetriever,
   loadHmacKeyVersions,
   markTutoringRequestFailed,
   markTutoringRequestProcessing,
+  PostgresDocumentRetriever,
   reconcileTutoringRequest,
   resolveTopicDocumentScope,
   ScopeResolutionError,
   UsageLimitExceededError,
   type DocumentChunk,
   type HmacKeyVersions,
+  type RetrieveRelevantChunksFn,
   type TutoringPipelineDeps,
 } from '@acos/core-tutoring';
 
@@ -117,21 +118,42 @@ export function __resetHmacKeysForTests(): void {
 // entitled to it" from "rate limited for an unrelated reason" beyond
 // what the status code itself conveys.
 //
-// NO LIVE INFERENCE: the retriever/classifier/generator/verifier wired
-// below are @acos/core-tutoring's deterministic fake implementations,
-// exactly as CMS-PO-017's Privacy Option B (Restricted External
-// Processing) requires for this stage — no provider, no credential, no
+// NO LIVE INFERENCE: the classifier/generator/verifier wired below are
+// @acos/core-tutoring's deterministic fake implementations, exactly as
+// CMS-PO-017's Privacy Option B (Restricted External Processing)
+// requires for this stage — no provider, no credential, no external
 // network call exists anywhere in this module or the package it calls.
+//
+// Task 6E Phase 6E-2 (CMS-PO-018-STAGE3-TASK6E-AUTH-001): retrieval
+// itself is NO LONGER the permanently-empty, hard-coded in-memory
+// `LexicalDocumentRetriever`/`CORPUS` wiring Stage 2 shipped with. This
+// route now constructs a real `PostgresDocumentRetriever`
+// (@acos/core-tutoring, Task 6E Phase 6E-1) PER REQUEST inside the
+// handler below, not as a module-level singleton — it needs `pool` and
+// `{ subscriptionPeriods, contentItems }`, both already obtained
+// per-request from `commerceRepositories()`, the same dependency this
+// route already threads through every other step. `PostgresDocumentRetriever`
+// is a pure translation layer over Task 6C-B's own `retrieveRelevantChunks()`
+// (independently reviewed, live CMS-version/ancestor-lifecycle
+// enforcement) — this route performs no retrieval logic, SQL, or
+// lifecycle check of its own; see that class's own header for why.
+//
+// `INERT_CORPUS_PLACEHOLDER` below is NOT a repeat of the old disclosed
+// Stage 2 limitation. The old `CORPUS` was empty AND ACTIVELY READ by
+// `LexicalDocumentRetriever`, which is why every request used to
+// REFUSE. `PostgresDocumentRetriever.retrieve()` never reads its
+// `corpus` parameter at all (confirmed by a dedicated Proxy-based test
+// in `postgresDocumentRetriever.test.ts`) — this placeholder exists
+// only because `TutoringPipelineDeps.corpus` is still a required field
+// of the type (Phase 6E-1 deliberately left `LexicalDocumentRetriever`
+// and its own callers working unchanged), not because retrieval still
+// depends on it here.
 //
 // PLACEHOLDER, DISCLOSED: `ASK_TOPIC_USER_POLICY`'s numbers and
 // `USAGE_LEDGER`'s `maxQuestionsTotal` are conservative stand-ins
 // pending CMS-PO-017 §13 items 3 (question cap) and 4 (budget) — not a
 // considered production limit, matching @acos/core-tutoring's own
-// usageLedger.ts disclosure. `CORPUS` is empty because real Plus-PDF
-// text sourcing is explicitly unbuilt (flagged in chunking.ts) — every
-// request therefore correctly REFUSEs with "no clear answer" rather
-// than fabricating one, which is the fail-closed behaviour this stage
-// requires, not a defect to work around here.
+// usageLedger.ts disclosure.
 // -----------------------------------------------------------------------
 
 const ASK_TOPIC_USER_POLICY: RateLimitPolicy = {
@@ -140,15 +162,34 @@ const ASK_TOPIC_USER_POLICY: RateLimitPolicy = {
   windowMs: 10 * 60_000,
 };
 
-const CORPUS = new Map<string, readonly DocumentChunk[]>();
+/** See the module header above — never read by `PostgresDocumentRetriever`, kept only to satisfy `TutoringPipelineDeps.corpus`'s existing required field. */
+const INERT_CORPUS_PLACEHOLDER = new Map<string, readonly DocumentChunk[]>();
 
-const PIPELINE_DEPS: Omit<TutoringPipelineDeps, 'content'> = {
-  retriever: new LexicalDocumentRetriever(),
+// Task 6E Phase 6E-2 test seam, mirroring this file's own
+// `__resetHmacKeysForTests` and the established `__setPoolForTests`/
+// `__setRateLimiterForTests` convention elsewhere in this app. Route-level
+// tests inject a test-double `RetrieveRelevantChunksFn` here rather than
+// exercising the real Postgres-backed SQL (`ts_rank_cd`,
+// `websearch_to_tsquery`, `unnest(...)`) against this file's own
+// hand-rolled in-memory `fakeTutoringPool` — that pool recognizes only the
+// specific accounting-table SQL patterns it already needs for
+// `acceptanceTransaction.ts`'s own queries, not real-Postgres full-text
+// search syntax, and was never meant to simulate one. SQL-level
+// correctness of `retrieveRelevantChunks()` itself is independently
+// reviewed under Task 6C-B and is Phase 6E-3's real-Postgres integration
+// suite's job, not re-proven at this route-test layer; `undefined` (the
+// default) restores the real, production `retrieveRelevantChunks` function.
+let retrieveRelevantChunksFnOverride: RetrieveRelevantChunksFn | undefined;
+export function __setRetrieveRelevantChunksFnForTests(fn: RetrieveRelevantChunksFn | null): void {
+  retrieveRelevantChunksFnOverride = fn ?? undefined;
+}
+
+const PIPELINE_DEPS: Omit<TutoringPipelineDeps, 'content' | 'retriever'> = {
   sufficiencyClassifier: new DeterministicFakeSufficiencyClassifier(),
   generator: new DeterministicFakeAnswerGenerator(),
   verifier: new DeterministicFakeAnswerVerifier(),
   ledger: new InMemoryUsageLedger({ maxQuestionsTotal: 500 }),
-  corpus: CORPUS,
+  corpus: INERT_CORPUS_PLACEHOLDER,
 };
 
 const MAX_QUESTION_LENGTH = 2000;
@@ -270,10 +311,24 @@ export async function POST(
 
     await markTutoringRequestProcessing(pool, acceptance.requestId);
 
+    // Task 6E Phase 6E-2: constructed per-request, not a module-level
+    // singleton, since `PostgresDocumentRetriever` needs this request's
+    // own `pool`/`{ subscriptionPeriods, contentItems }` — see the module
+    // header comment above. `retrieveRelevantChunksFnOverride` is
+    // `undefined` in production, which falls through to
+    // `PostgresDocumentRetriever`'s own default (the real
+    // `retrieveRelevantChunks`); tests set it via
+    // `__setRetrieveRelevantChunksFnForTests`.
+    const retriever = new PostgresDocumentRetriever(
+      { subscriptionPeriods, contentItems },
+      pool,
+      retrieveRelevantChunksFnOverride,
+    );
+
     let result;
     try {
       result = await askAboutTopic(
-        { ...PIPELINE_DEPS, content: { subscriptionPeriods, contentItems } },
+        { ...PIPELINE_DEPS, content: { subscriptionPeriods, contentItems }, retriever },
         userId,
         params.productId,
         params.topicId,
