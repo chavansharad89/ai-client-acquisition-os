@@ -2,7 +2,7 @@
 ## Usage Limits and AI Spend Ceiling (§13 Items 3 and 4)
 
 **Decision IDs:** CMS-PO-017-DEC-003 (per-user question limit), CMS-PO-017-DEC-004 (monthly AI spend ceiling) — numbered to match CMS-PO-017 §13's existing item numbering, not a new decision-ID series.
-**Decision status:** APPROVED. **Amended 2026-11-20 — see §12.** The amendment resolves two items this record's own §9 originally left open (the daily reset-boundary timezone and the question-counting policy) under the same CMS-PO-017-DEC-003 decision ID; no new decision ID was created, per the governance convention already established by CMS-PO-018 §16/§17's own in-place amendments. §§1-11 below are preserved exactly as originally approved; §12 is additive.
+**Decision status:** APPROVED. **Amended 2026-11-20 — see §12.** The amendment resolves two items this record's own §9 originally left open (the daily reset-boundary timezone and the question-counting policy) under the same CMS-PO-017-DEC-003 decision ID; no new decision ID was created, per the governance convention already established by CMS-PO-018 §16/§17's own in-place amendments. §§1-11 below are preserved exactly as originally approved; §12 is additive. **Cross-reference, 2026-11-24 — see §13.** CMS-PO-017-DEC-003's daily per-user question-limit *value* (20/day) is superseded by `CMS-PO-021` §3.2 (new approved value: 50 accepted requests/learner/day, CMS-configurable). §§1–12 below, including this decision's full history and the 2026-11-20 amendment, are preserved unchanged as the historical record; only §13 is added, additively, to record the supersession and its boundaries.
 **Approval date:** 2026-11-20 (original); amendment also 2026-11-20.
 **Decision owner:** Product Owner.
 
@@ -156,3 +156,24 @@ Consistent with the original record's own discipline (§9) and the task's explic
 ### 12.5 Traceability
 
 Referenced by, and used to update, `CMS_PO_018_STAGE3_AUTHORIZATION_PROPOSAL.md` §C — see that document's own updated text. Does not alter Privacy Option B, Architecture Option B, Integration Strategy Option D, Retrieval Technology Option C, or the C07 verifier-experiment authorization. Does not authorize Stage 3 implementation.
+
+---
+
+## 13. Cross-Reference (2026-11-24) — Daily Question-Limit Value Superseded by `CMS-PO-021`
+
+**This section is additive. §§1–12 above, including the original 2026-11-20 approval and amendment, are preserved exactly as written and remain the historical record of what was approved and when. Nothing above this section is rewritten.**
+
+**What changes:** the exact numeric value in §2's table ("Per-user question limit (item 3)" = 20 questions per user per day) is **superseded** by `CMS_PO_021_GLOBAL_AI_TUTOR_CMS_CONFIGURATION_PO_DECISION.md` §3.2/§3.2a, which the Product Owner approved on 2026-11-24: the daily accepted-request limit is now **50 accepted requests per learner per day**, CMS-configurable, shared platform-wide across Plus/Pro/Max.
+
+**What does not change — restated explicitly so this cross-reference cannot be read as a broader revision:**
+
+- **CMS-PO-017-DEC-004** (the ₹500/month aggregate spend ceiling, §2/§3/§6) is entirely unaffected. Only the per-user/per-learner daily *count* limit changes; the monthly spend ceiling does not.
+- **The `Asia/Kolkata` (IST) reset timezone** (§12.1) is unchanged — it continues to govern the daily reset boundary regardless of the limit's numeric value.
+- **The question-counting policy** (§12.2 — counted once on acceptance, outcome-independent) is unchanged.
+- **The mandatory idempotency requirement** (§12.3) is unchanged.
+- **§6's atomic-accounting, server-side-only enforcement, and no-client-supplied-reset requirements** are unchanged, and continue to apply to whichever numeric value CMS configuration currently holds — `CMS-PO-021` §3.2 item 6 restates this explicitly: CMS configuration must not bypass atomic acceptance, idempotency, or any other mandatory control.
+- **This decision record itself is not deleted, archived, or marked invalid.** It remains the authoritative historical record of the original 20/day approval and its 2026-11-20 amendment.
+
+**Decision owner:** Product Owner. **Cross-reference recorded:** 2026-11-24.
+
+**Traceability:** see `CMS-PO-021` §3.2/§3.2a/§6.1 for the full resolution, including why the value changed and what was explicitly preserved. This section and that record's §3.2a are companion entries describing the same supersession from each file's own side.
