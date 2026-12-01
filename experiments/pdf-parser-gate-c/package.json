@@ -1,0 +1,12 @@
+{
+  "name": "@acos/experiment-pdf-parser-gate-c",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Stage 3, Task 5.1 (CMS-PO-018-STAGE3-AUTH-001): isolated, offline PDF-parser installation/validation experiment for Gate C. NOT wired into any production package, route, or workspace consumer. No CMS/R2/Postgres/tutoring-route/provider connection exists anywhere in this package.",
+  "scripts": {
+    "experiment": "node src/runHarness.mjs"
+  },
+  "dependencies": {
+    "pdfjs-dist": "5.5.207"
+  }
+}

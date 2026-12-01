@@ -1,0 +1,2 @@
+- [Learning Progress review](project_learning_progress_review.md) — 2026-11-18 safe to ship; 3 Low open (redirect-as-success, RL order, listForUser failure)
+- [CMS-PO-015 security review](project_cms_po_015_review.md) — 2026-11-09 verdict APPROVED WITH FINDINGS, no blockers; Low test gaps open; release auth still separate

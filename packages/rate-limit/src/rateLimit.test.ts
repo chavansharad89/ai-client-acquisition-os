@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  assertPolicy,
   bucketKey,
   consumeAll,
   createMemoryRateLimiter,
   CREATE_ORDER_EMAIL_POLICY,
   CREATE_ORDER_IP_POLICY,
+  PROGRESS_COMPLETE_USER_POLICY,
+  PROGRESS_VIEW_USER_POLICY,
   windowStart,
   type RateLimitPolicy,
 } from './index';
@@ -216,5 +219,24 @@ describe('the configured policies', () => {
     // The email budget is the tighter of the two: an email identifies a
     // person far better than a shared IP does.
     expect(CREATE_ORDER_EMAIL_POLICY.limit).toBeLessThan(CREATE_ORDER_IP_POLICY.limit);
+  });
+});
+
+describe('Learning Progress policies (PROGRESS_VIEW_USER_POLICY / PROGRESS_COMPLETE_USER_POLICY)', () => {
+  it('are well-formed and match the approved values', () => {
+    expect(() => assertPolicy(PROGRESS_VIEW_USER_POLICY)).not.toThrow();
+    expect(() => assertPolicy(PROGRESS_COMPLETE_USER_POLICY)).not.toThrow();
+
+    expect(PROGRESS_VIEW_USER_POLICY.name).toBe('progress-view:user');
+    expect(PROGRESS_VIEW_USER_POLICY.limit).toBe(120);
+    expect(PROGRESS_VIEW_USER_POLICY.windowMs).toBe(5 * 60_000);
+
+    expect(PROGRESS_COMPLETE_USER_POLICY.name).toBe('progress-complete:user');
+    expect(PROGRESS_COMPLETE_USER_POLICY.limit).toBe(60);
+    expect(PROGRESS_COMPLETE_USER_POLICY.windowMs).toBe(5 * 60_000);
+  });
+
+  it('complete is tighter than view, mirroring the create-order email/IP asymmetry above', () => {
+    expect(PROGRESS_COMPLETE_USER_POLICY.limit).toBeLessThan(PROGRESS_VIEW_USER_POLICY.limit);
   });
 });
