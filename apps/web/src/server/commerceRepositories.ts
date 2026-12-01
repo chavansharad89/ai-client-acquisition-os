@@ -8,6 +8,7 @@ import {
 import { createPgEntitlementRepository } from '@acos/core-entitlements';
 import { createPgIdentityRepository } from '@acos/core-identity';
 import { createPgSubscriptionPeriodRepository } from '@acos/core-subscriptions';
+import { createPgAiTutorConfigVersionRepository } from '@acos/core-tutoring';
 
 import { getAssetStorage } from './assetStorage';
 import { getPool } from './db';
@@ -61,6 +62,13 @@ import { getPool } from './db';
 // `FOR UPDATE` transaction), not a repository, so there is nothing to
 // wrap here -- the same shared pool every other entry in this object is
 // already built from.
+//
+// `aiTutorConfigVersions` was added for CMS-PO-021 v1.6 §6b's Stage 1
+// admin API (apps/web/app/api/cms/admin/ai-tutor-config/**) --
+// administrative configuration-version persistence only, independent
+// of every other repository here; it has no relationship to
+// `contentItems`, `subscriptionPeriods`, or any runtime AI Tutor code
+// path (none of those read this repository).
 export function commerceRepositories() {
   const sql = getPool();
   return {
@@ -73,6 +81,7 @@ export function commerceRepositories() {
     planDisplayNames: createPgPlanDisplayNameRepository(sql),
     storage: getAssetStorage(),
     uploadSessions: createPgUploadSessionRepository(sql),
+    aiTutorConfigVersions: createPgAiTutorConfigVersionRepository(sql),
     pool: sql,
   };
 }

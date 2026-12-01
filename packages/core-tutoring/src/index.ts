@@ -140,3 +140,19 @@ export {
 } from './answerRetention';
 
 export { createAnswerRedactionStore } from './answerRetentionPgStore';
+
+export {
+  createPgAiTutorConfigVersionRepository,
+  type AiTutorConfigVersion,
+  type AiTutorConfigVersionRepository,
+  type CreateAiTutorConfigVersionInput,
+  type ListAiTutorConfigVersionsOptions,
+  type SqlClient as AiTutorConfigSqlClient,
+} from './aiTutorConfigRepository';
+
+export {
+  validateCreateAiTutorConfigVersionBody,
+  type AiTutorConfigVersionValidationError,
+  type AiTutorConfigVersionValidationErrorKind,
+  type ValidateCreateAiTutorConfigVersionBodyResult,
+} from './aiTutorConfigValidation';
